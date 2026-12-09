@@ -8,8 +8,8 @@ export default async function handler(request) {
     : {};
 
   const { kv, db } = createNetlifyBlobsStores({
-    kvStore: getStore('bili-mcp-kv'),
-    memStore: getStore('bili-mcp-memories'),
+    kvStore: getStore({ name: 'bili-mcp-kv', consistency: 'strong' }),
+    memStore: getStore({ name: 'bili-mcp-memories', consistency: 'strong' }),
   });
 
   const env = {

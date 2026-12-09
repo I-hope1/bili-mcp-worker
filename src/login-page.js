@@ -29,7 +29,7 @@ export function renderLoginPage() {
 <body>
   <div class="card">
     <h1>📺 Bilibili MCP Connector</h1>
-    <div class="sub">Cloudflare Workers · 为 Gemini App 提供 B 站能力</div>
+    <div class="sub">Serverless · 为 Gemini App 提供 B 站能力</div>
 
     <label class="label" for="tokenInput">管理密钥（仅通过请求头发送，不会出现在 URL 中）</label>
     <div class="token-row">
@@ -127,7 +127,7 @@ export function renderLoginPage() {
             } else if (p.status === 'success') {
               stopPoll();
               statusBox.textContent = '✅ 登录成功：' + (p.account?.uname || '') + ' (UID: ' + (p.account?.mid || '') + ')';
-              qrBox.innerHTML = '<span style="color:#4ade80;">授权完成，凭据已安全存入 Cloudflare KV</span>';
+              qrBox.innerHTML = '<span style="color:#4ade80;">授权完成，凭据已加密存入持久化存储</span>';
             } else if (p.status === 'expired' || p.status === 'error' || p.status === 'cancelled') {
               stopPoll();
               statusBox.textContent = '❌ 扫码状态：' + (p.error || p.status);
@@ -148,7 +148,7 @@ export function renderLoginPage() {
       try {
         await api('/api/logout', { method: 'POST', body: '{}' });
         statusBox.textContent = '已退出登录';
-        qrBox.innerHTML = '<span style="color:#64748b;font-size:13px;">已清除 KV 中的凭据</span>';
+        qrBox.innerHTML = '<span style="color:#64748b;font-size:13px;">已清除持久化的登录凭据</span>';
       } catch (e) {
         statusBox.textContent = '❌ 退出失败：' + e.message;
       }
