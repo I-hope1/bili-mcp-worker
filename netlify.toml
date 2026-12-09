@@ -7,5 +7,6 @@
   BILI_OWNER_MID = "可选：你的 B 站主号 UID（留空则不设默认私信白名单）"
   BILI_ALLOW_PUBLIC_COMMENT = "可选：是否允许发公开评论（填 true 开启，默认 false）"
   BILI_ALLOW_SEND_DM = "可选：是否允许发私信（填 true 开启，默认 false）"
+  BILI_ALLOW_LIKE = "可选：是否允许视频/评论点赞（填 true 开启，默认 false）"
   BILI_PROXY_URL = "可选：家宽写代理地址（Edge 直连读 B 站通常无需填写，仅高频发评防折叠时可选）"
   BILI_PROXY_TOKEN = "可选：若填写了 BILI_PROXY_URL，填对应的 x-proxy-token"

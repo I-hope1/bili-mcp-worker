@@ -465,6 +465,7 @@ export function createBiliClient({
   const cursorFile = () => 'bili-cursors.json';
   const quotaFile = () => 'bili-quota.json';
   const likeQuotaFile = () => 'bili-like-quota.json';
+  const runtimeStateFile = () => 'bili-runtime-state.json';
   const picCacheFile = () => 'bili-pic-uploads.json';
   const roamFile = () => 'bili-roam.json';
   const qrFile = () => 'bili-qr-session.json';
@@ -473,10 +474,27 @@ export function createBiliClient({
   let nextQrStartAt = 0;
   let navCache = { at: 0, mid: '', data: null };
   const metaCache = new Map();
-  let banState = { until: 0, streak: 0, why: '' };
+  const persistedRuntime = readJsonSafe(storage, runtimeStateFile(), null);
+  let banState = {
+    until: Number(persistedRuntime?.banState?.until) || 0,
+    streak: Number(persistedRuntime?.banState?.streak) || 0,
+    why: String(persistedRuntime?.banState?.why || ''),
+  };
+  let lastLikeAt = Number(persistedRuntime?.lastLikeAt) || 0;
   let lastReqAt = 0;
   let reqChain = Promise.resolve();
   let writeTail = Promise.resolve();
+
+  function persistRuntimeState() {
+    atomicWriteSecretJson(storage, runtimeStateFile(), {
+      banState: {
+        until: Number(banState.until) || 0,
+        streak: Number(banState.streak) || 0,
+        why: String(banState.why || ''),
+      },
+      lastLikeAt: Number(lastLikeAt) || 0,
+    });
+  }
 
   function throttle() {
     if (throttleGapMs <= 0) return Promise.resolve();
@@ -608,6 +626,7 @@ export function createBiliClient({
     const mins = Math.min(30, 5 * (2 ** (banState.streak - 1)));
     banState.until = now() + mins * 60_000;
     banState.why = why;
+    persistRuntimeState();
     return mins;
   }
 
@@ -647,7 +666,12 @@ export function createBiliClient({
       return { ...json, message: `${json.message || '风控限制'}（已自动退避 ${mins} 分钟）` };
     }
     if (Number(json?.code) === 0) {
-      banState.streak = 0;
+      if (banState.streak > 0 || banState.until > 0) {
+        banState.streak = 0;
+        banState.until = 0;
+        banState.why = '';
+        persistRuntimeState();
+      }
       if (useCache) {
         metaCache.set(urlStr, { at: now(), data: json });
         if (metaCache.size > 200) {
@@ -967,7 +991,6 @@ export function createBiliClient({
   }
 
   let likeChain = Promise.resolve();
-  let lastLikeAt = 0;
   function likeThrottle(gapMs = 3000) {
     const step = likeChain.then(async () => {
       const elapsed = now() - lastLikeAt;
@@ -975,6 +998,7 @@ export function createBiliClient({
         await new Promise((r) => setTimeout(r, gapMs - elapsed));
       }
       lastLikeAt = now();
+      persistRuntimeState();
     });
     likeChain = step.catch(() => {});
     return step;
@@ -1752,6 +1776,112 @@ export function createBiliClient({
     };
   }
 
+  function validateExternalImageUrl(rawUrl) {
+    let u;
+    try {
+      u = new URL(String(rawUrl || '').trim());
+    } catch {
+      throw new Error('图片 URL 格式无效');
+    }
+    if (u.protocol !== 'https:') {
+      throw new Error('安全限制：图片 URL 仅允许 https:// 协议');
+    }
+    if (u.username || u.password) {
+      throw new Error('安全限制：图片 URL 不允许包含认证凭据');
+    }
+    const host = u.hostname.toLowerCase().replace(/\.+$/, '');
+    if (
+      !host
+      || !host.includes('.')
+      || host === 'localhost'
+      || host.endsWith('.localhost')
+      || host.endsWith('.local')
+      || host.endsWith('.internal')
+      || host.endsWith('.arpa')
+      || host.includes(':')
+      || host.startsWith('[')
+    ) {
+      throw new Error(`安全限制：禁止访问内网或本地主机 (${host || 'unknown'})`);
+    }
+    // Reject all IPv4 literals (and decimal/octal/hex numeric IP forms) to prevent direct private/metadata IP SSRF
+    if (/^\d+(?:\.\d+){0,3}$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) {
+      throw new Error(`安全限制：禁止直接通过 IP 地址拉取图片 (${host})`);
+    }
+    return u;
+  }
+
+  async function fetchExternalImageSafe(initialUrl, maxBytes = 5 * 1024 * 1024) {
+    let currentUrl = validateExternalImageUrl(initialUrl).href;
+    let res;
+    for (let hop = 0; hop < 4; hop++) {
+      res = await fetch(currentUrl, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location');
+        try { await res.body?.cancel(); } catch {}
+        if (!loc || hop === 3) {
+          throw new Error('图片 URL 重定向次数过多或目标无效');
+        }
+        const nextUrl = new URL(loc, currentUrl).href;
+        currentUrl = validateExternalImageUrl(nextUrl).href;
+        continue;
+      }
+      break;
+    }
+
+    if (!res || !res.ok) {
+      try { await res?.body?.cancel(); } catch {}
+      throw new Error(`拉取图片 URL 失败（HTTP ${res?.status || 'unknown'}）`);
+    }
+    const ct = (res.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
+    if (!ct || !ct.startsWith('image/')) {
+      try { await res.body?.cancel(); } catch {}
+      throw new Error(`目标 URL 不是图片类型（${ct || 'unknown'}）`);
+    }
+    const cl = Number(res.headers.get('content-length') || '0');
+    if (cl > maxBytes) {
+      try { await res.body?.cancel(); } catch {}
+      throw new Error(`图片体积过大（${(cl / 1024 / 1024).toFixed(2)} MB），请压缩到 5 MB 以内`);
+    }
+
+    if (!res.body) {
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength > maxBytes) {
+        throw new Error(`图片体积过大（${(ab.byteLength / 1024 / 1024).toFixed(2)} MB），请压缩到 5 MB 以内`);
+      }
+      return { bytes: new Uint8Array(ab), mimeType: ct };
+    }
+
+    const reader = res.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error('图片体积超过 5 MB 上限，已中止下载');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return { bytes: out, mimeType: ct };
+  }
+
   async function uploadImage(source) {
     const raw = String(source || '').trim();
     if (!raw) throw new Error('图片输入为空');
@@ -1763,15 +1893,10 @@ export function createBiliClient({
 
     let bytes;
     let mimeType = 'image/png';
-    if (/^https?:\/\//i.test(raw)) {
-      const imgRes = await fetch(raw, { signal: AbortSignal.timeout(15_000) });
-      if (!imgRes.ok) throw new Error(`拉取图片 URL 失败（HTTP ${imgRes.status}）`);
-      const ct = (imgRes.headers.get('content-type') || '').split(';', 1)[0].trim().toLowerCase();
-      if (ct && !ct.startsWith('image/')) {
-        throw new Error(`目标 URL 不是图片类型（${ct}）`);
-      }
-      if (ct) mimeType = ct;
-      bytes = new Uint8Array(await imgRes.arrayBuffer());
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw)) {
+      const fetched = await fetchExternalImageSafe(raw, 5 * 1024 * 1024);
+      bytes = fetched.bytes;
+      mimeType = fetched.mimeType;
     } else {
       let b64 = raw;
       const dataMatch = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/i.exec(raw);
@@ -1779,7 +1904,11 @@ export function createBiliClient({
         mimeType = dataMatch[1].toLowerCase();
         b64 = dataMatch[2];
       }
-      const bin = atob(b64.replace(/\s+/g, ''));
+      const cleanB64 = b64.replace(/\s+/g, '');
+      if (Math.ceil((cleanB64.length * 3) / 4) > 5 * 1024 * 1024 + 4) {
+        throw new Error('图片 Base64 体积超过 5 MB 上限，请压缩后重试');
+      }
+      const bin = atob(cleanB64);
       bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     }
@@ -1843,13 +1972,20 @@ export function createBiliClient({
     };
   }
 
-  async function sendDm({ toMid, text = '', imagePath = '', imageUrl = '', imageBase64 = '', allowedMids = null } = {}) {
+  async function sendDm({ toMid, text = '', imagePath = '', imageUrl = '', imageBase64 = '', allowedMids = [], allowAll = false } = {}) {
     const receiver = String(toMid || '').trim();
     if (!SAFE_MID_RE.test(receiver)) {
       throw new Error('收信人 B 站 UID 格式无效');
     }
-    if (Array.isArray(allowedMids)) {
-      const allowSet = new Set(allowedMids.map((x) => String(x || '').trim()).filter(Boolean));
+    if (!allowAll) {
+      const allowSet = new Set(
+        (Array.isArray(allowedMids) ? allowedMids : [])
+          .map((x) => String(x || '').trim())
+          .filter(Boolean),
+      );
+      if (allowSet.size === 0) {
+        throw new Error('安全白名单拦截：尚未配置 BILI_OWNER_MID 或 BILI_ALLOW_MIDS，已拒绝发送私信');
+      }
       if (!allowSet.has(receiver)) {
         throw new Error(`安全白名单拦截：目标 UID (${receiver}) 不在已授权的 B 站私信白名单内`);
       }

@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import worker from '../src/worker.js';
 import { createBiliFetch } from '../src/proxy-fetch.js';
 import { createBiliClient } from '../src/bili/bili-client.js';
+import { createKvBackedStateStore } from '../src/kv-store.js';
 import { createFirestoreStores } from '../src/firestore-adapter.js';
 import { createNetlifyBlobsStores } from '../src/netlify-blobs-adapter.js';
 import { createNodeServer } from '../src/node-server.js';
@@ -420,6 +422,182 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   const delOut = await db.deleteMemory(searchItems[0].id);
   assert.equal(delOut.deleted, true);
   assert.equal((await db.searchMemories({ keyword: 'Netlify' })).length, 0);
+}
+
+// 11. OAuth security hardening: redirect_uri registration match, mandatory PKCE S256, client/redirect binding
+{
+  const oauthKv = makeMockKv();
+  const oauthEnv = { BILI_KV: oauthKv, MCP_AUTH_TOKEN: 'oauth-master-secret' };
+
+  // 11a. Register client with valid HTTPS redirect_uri
+  const regRes = await worker.fetch(
+    new Request('https://example.com/oauth/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        client_name: 'Gemini App',
+        redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/demo'],
+      }),
+    }),
+    oauthEnv,
+  );
+  assert.equal(regRes.status, 201);
+  const reg = await regRes.json();
+
+  const verifier = 'a'.repeat(48);
+  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+
+  // 11b. Reject unregistered redirect_uri
+  const badRedirect = await worker.fetch(
+    new Request(`https://example.com/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent('https://evil.example.com/cb')}&code_challenge=${challenge}&code_challenge_method=S256`),
+    oauthEnv,
+  );
+  assert.equal(badRedirect.status, 400);
+
+  // 11c. Reject missing PKCE
+  const noPkce = await worker.fetch(
+    new Request(`https://example.com/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent('https://oauth-redirect.googleusercontent.com/r/demo')}`),
+    oauthEnv,
+  );
+  assert.equal(noPkce.status, 400);
+
+  // 11d. Valid authorize GET + POST -> 302 with code
+  const okGet = await worker.fetch(
+    new Request(`https://example.com/oauth/authorize?client_id=${reg.client_id}&redirect_uri=${encodeURIComponent('https://oauth-redirect.googleusercontent.com/r/demo')}&state=st1&code_challenge=${challenge}&code_challenge_method=S256`),
+    oauthEnv,
+  );
+  assert.equal(okGet.status, 200);
+
+  const form = new FormData();
+  form.set('client_id', reg.client_id);
+  form.set('redirect_uri', 'https://oauth-redirect.googleusercontent.com/r/demo');
+  form.set('state', 'st1');
+  form.set('code_challenge', challenge);
+  form.set('code_challenge_method', 'S256');
+  form.set('token', 'oauth-master-secret');
+  const okPost = await worker.fetch(new Request('https://example.com/oauth/authorize', { method: 'POST', body: form }), oauthEnv);
+  assert.equal(okPost.status, 302);
+  const loc = new URL(okPost.headers.get('location'));
+  const code = loc.searchParams.get('code');
+  assert.ok(code && code.length >= 32);
+
+  // 11e. Token exchange must verify client_id + redirect_uri + PKCE verifier
+  const tokRes = await worker.fetch(
+    new Request('https://example.com/oauth/token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code,
+        client_id: reg.client_id,
+        redirect_uri: 'https://oauth-redirect.googleusercontent.com/r/demo',
+        code_verifier: verifier,
+      }).toString(),
+    }),
+    oauthEnv,
+  );
+  assert.equal(tokRes.status, 200);
+  const tok = await tokRes.json();
+  assert.ok(tok.access_token.startsWith('bili_at_'));
+}
+
+// 12. Persistent banState + AES-256-GCM credential encryption + backward-compat plaintext
+{
+  const encKv = makeMockKv();
+  const s1 = await createKvBackedStateStore(encKv, { encryptionSecret: 'super-secret-key' });
+  s1.store.setJson('bili-credentials.json', {
+    sessdata: 'my_secret_sessdata_123',
+    bili_jct: '0123456789abcdef0123456789abcdef',
+    mid: '123456',
+  });
+  await s1.flush();
+
+  const rawStored = await encKv.get('bili-credentials.json');
+  assert.ok(rawStored.includes('aes-256-gcm-v1'), 'credentials should be encrypted in KV');
+  assert.ok(!rawStored.includes('my_secret_sessdata_123'), 'plaintext SESSDATA must not appear in KV');
+
+  const s2 = await createKvBackedStateStore(encKv, { encryptionSecret: 'super-secret-key' });
+  const reloaded = s2.store.getJson('bili-credentials.json');
+  assert.equal(reloaded.sessdata, 'my_secret_sessdata_123');
+
+  // Persistent banState across BiliClient instances
+  const c1 = createBiliClient({
+    storage: s2.store,
+    fetchImpl: async () => new Response('blocked', { status: 412 }),
+    throttleGapMs: 0,
+  });
+  await assert.rejects(() => c1.getUserProfile('123456'), /限流|风控/);
+  await s2.flush();
+
+  let upstreamCalled = false;
+  const s3 = await createKvBackedStateStore(encKv, { encryptionSecret: 'super-secret-key' });
+  const c2 = createBiliClient({
+    storage: s3.store,
+    fetchImpl: async () => { upstreamCalled = true; return new Response('{}', { status: 200 }); },
+    throttleGapMs: 0,
+  });
+  await assert.rejects(() => c2.getUserProfile('123456'), /风控退避保护中/);
+  assert.equal(upstreamCalled, false, 'persisted banState must short-circuit upstream request');
+}
+
+// 13. DM whitelist fail-closed + SSRF guard on uploadImage + BILI_ALLOW_LIKE gate + Node 413 limit
+{
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  store.setJson('bili-credentials.json', {
+    sessdata: 'dummy_sessdata_1234567890',
+    bili_jct: '0123456789abcdef0123456789abcdef',
+    mid: '123456',
+  });
+  const bili = createBiliClient({ storage: store, throttleGapMs: 0 });
+
+  // DM with empty allowedMids must fail-closed
+  await assert.rejects(() => bili.sendDm({ toMid: '999999', text: 'hi', allowedMids: [] }), /安全白名单拦截/);
+
+  // SSRF URLs must be rejected before fetching
+  for (const badUrl of [
+    'http://127.0.0.1/a.png',
+    'https://169.254.169.254/latest/meta-data/',
+    'https://localhost/test.png',
+    'https://metadata.google.internal/computeMetadata/v1/',
+  ]) {
+    await assert.rejects(() => bili.uploadImage(badUrl), /安全限制/);
+  }
+
+  // BILI_ALLOW_LIKE default false blocks bili_like_video
+  const likeRes = await worker.fetch(
+    new Request('https://example.com/mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-secret-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 30,
+        method: 'tools/call',
+        params: { name: 'bili_like_video', arguments: { target: 'BV11R3G6VEtu' } },
+      }),
+    }),
+    { BILI_KV: makeMockKv(), MCP_AUTH_TOKEN: 'test-secret-token' },
+  );
+  const likeBody = await likeRes.text();
+  assert.ok(likeBody.includes('BILI_ALLOW_LIKE=false') || likeBody.includes('夜间禁用时段'));
+
+  // Node server rejects oversized body with 413
+  const smallServer = createNodeServer({
+    env: { STORAGE_MODE: 'memory', MCP_AUTH_TOKEN: 'tok' },
+    maxBodyBytes: 128,
+  });
+  await new Promise((resolve) => smallServer.listen(0, '127.0.0.1', resolve));
+  const { port } = smallServer.address();
+  try {
+    const bigRes = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer tok', 'content-type': 'application/json' },
+      body: 'x'.repeat(512),
+    });
+    assert.equal(bigRes.status, 413);
+  } finally {
+    await new Promise((resolve) => smallServer.close(resolve));
+  }
 }
 
 console.log('✅ All smoke tests passed!');

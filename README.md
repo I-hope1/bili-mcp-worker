@@ -58,7 +58,7 @@
 | | `bili_roam_pick` | 按关键词随机挑选未看过的视频并读取详情（适合定时巡检） |
 | **主动互动** *(默认关闭)* | `bili_reply_comment` | 发表或回复评论（支持附带图片，需 `BILI_ALLOW_PUBLIC_COMMENT=true`，受时段与配额保护） |
 | | `bili_send_dm` | 向白名单 UID 发文字/图片私信（需 `BILI_ALLOW_SEND_DM=true`） |
-| | `bili_like_video` / `bili_like_comment` | 为视频或热评点赞（串行节流 + 小时/日上限 + 夜间禁用） |
+| | `bili_like_video` / `bili_like_comment` | 为视频或热评点赞（需 `BILI_ALLOW_LIKE=true`，串行节流 + 小时/日上限 + 夜间禁用） |
 | **跨次记忆** | `memory_save` / `memory_search` / `memory_delete` | 持久化跨次记忆账本（自动适配 Blobs / Firestore / D1），供定时任务保持连续记忆 |
 
 ---

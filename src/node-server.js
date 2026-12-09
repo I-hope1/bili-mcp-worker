@@ -18,7 +18,9 @@ function buildExternalUrl(req) {
   return `${proto}://${hostHeader}${path}`;
 }
 
-export function createNodeServer({ env = process.env, stores = null } = {}) {
+const MAX_REQUEST_BODY_BYTES = 8 * 1024 * 1024; // 8 MB (supports 5 MB base64 image payloads)
+
+export function createNodeServer({ env = process.env, stores = null, maxBodyBytes = MAX_REQUEST_BODY_BYTES } = {}) {
   const storageMode = String(env.STORAGE_MODE || 'firestore').trim().toLowerCase();
   const resolvedStores = stores || (storageMode === 'memory' ? createInMemoryStores() : createFirestoreStores({ env }));
 
@@ -43,8 +45,27 @@ export function createNodeServer({ env = process.env, stores = null } = {}) {
 
       let body;
       if (method !== 'GET' && method !== 'HEAD') {
+        const contentLen = Number(req.headers['content-length'] || '0');
+        if (contentLen > maxBodyBytes) {
+          res.statusCode = 413;
+          res.setHeader('content-type', 'application/json; charset=utf-8');
+          res.end(JSON.stringify({ error: `Payload Too Large (max ${maxBodyBytes} bytes)` }));
+          req.resume();
+          return;
+        }
         const chunks = [];
-        for await (const chunk of req) chunks.push(chunk);
+        let total = 0;
+        for await (const chunk of req) {
+          total += chunk.length;
+          if (total > maxBodyBytes) {
+            res.statusCode = 413;
+            res.setHeader('content-type', 'application/json; charset=utf-8');
+            res.end(JSON.stringify({ error: `Payload Too Large (max ${maxBodyBytes} bytes)` }));
+            req.destroy();
+            return;
+          }
+          chunks.push(chunk);
+        }
         if (chunks.length > 0) body = Buffer.concat(chunks);
       }
 

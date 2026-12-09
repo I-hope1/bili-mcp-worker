@@ -85,7 +85,7 @@ export default {
         return jsonResponse({ error: 'Unauthorized: 请通过 Authorization: Bearer 提供有效的 MCP_AUTH_TOKEN' }, 401);
       }
 
-      const { store, flush } = await createKvBackedStateStore(env.BILI_KV);
+      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
       const bili = createBiliClient({ storage: store, fetchImpl: createBiliFetch(env) });
 
       try {
@@ -143,7 +143,7 @@ export default {
       if (!constantTimeEqual(sig, expectedSig)) {
         return jsonResponse({ error: '音频签名无效' }, 403);
       }
-      const { store } = await createKvBackedStateStore(env.BILI_KV);
+      const { store } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
       const bili = createBiliClient({
         storage: store,
         fetchImpl: createBiliFetch(env),
@@ -168,7 +168,7 @@ export default {
         });
       }
 
-      const { store, flush } = await createKvBackedStateStore(env.BILI_KV);
+      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
       const bili = createBiliClient({ storage: store, fetchImpl: createBiliFetch(env) });
       const signAudioUrl = async ({ bvid, cid }) => {
         const signingSecret = String(env.MCP_AUTH_TOKEN || '').trim();

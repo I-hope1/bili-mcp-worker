@@ -21,6 +21,11 @@
       "value": "false",
       "required": false
     },
+    "BILI_ALLOW_LIKE": {
+      "description": "是否允许视频与评论点赞（true/false，默认 false）",
+      "value": "false",
+      "required": false
+    },
     "BILI_DAILY_COMMENT_LIMIT": {
       "description": "每日评论上限（默认 10）",
       "value": "10",

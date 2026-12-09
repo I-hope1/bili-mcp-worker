@@ -26,6 +26,7 @@ BILI_ALLOW_MIDS = ""
 # 默认关闭主动写操作，确认需求与风控后再按需开启
 BILI_ALLOW_SEND_DM = "false"
 BILI_ALLOW_PUBLIC_COMMENT = "false"
+BILI_ALLOW_LIKE = "false"
 BILI_DAILY_COMMENT_LIMIT = "10"
 BILI_HOURLY_COMMENT_LIMIT = "3"
 # 可选：B 站请求转发代理（当 CF Worker 直连 B 站遇 412 时取消注释并填入自有代理地址）

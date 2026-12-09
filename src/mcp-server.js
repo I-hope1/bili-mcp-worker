@@ -19,6 +19,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
   const hourlyCommentLimit = Math.max(1, Math.min(Number(env.BILI_HOURLY_COMMENT_LIMIT) || 10, 50));
   const allowSendDm = String(env.BILI_ALLOW_SEND_DM || '').toLowerCase() === 'true';
   const allowPublicComment = String(env.BILI_ALLOW_PUBLIC_COMMENT || '').toLowerCase() === 'true';
+  const allowLike = String(env.BILI_ALLOW_LIKE || '').toLowerCase() === 'true';
   const allowedMids = parseAllowMids(env);
 
   function checkQuietHours() {
@@ -163,7 +164,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           text,
           imageUrl,
           imageBase64,
-          allowedMids: allowedMids.length > 0 ? allowedMids : null,
+          allowedMids,
         });
       },
     },
@@ -212,6 +213,9 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
       handler: async ({ target }) => {
         const qh = checkQuietHours();
         if (qh) return qh;
+        if (!allowLike) {
+          return { ok: false, error: '点赞开关未开启 (BILI_ALLOW_LIKE=false)' };
+        }
         return bili.likeVideo({ target, hourlyLimit: 3, dailyLimit: 25 });
       },
     },
@@ -229,6 +233,9 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
       handler: async ({ target, rpid }) => {
         const qh = checkQuietHours();
         if (qh) return qh;
+        if (!allowLike) {
+          return { ok: false, error: '点赞开关未开启 (BILI_ALLOW_LIKE=false)' };
+        }
         return bili.likeComment({ target, rpid, hourlyLimit: 5, dailyLimit: 40 });
       },
     },
