@@ -1,4 +1,5 @@
 [build]
+  command = "echo 'No static build step required'"
   publish = "netlify/public"
   edge_functions = "netlify/edge-functions"
 
