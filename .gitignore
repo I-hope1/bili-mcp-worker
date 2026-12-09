@@ -1,0 +1,15 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+.wrangler/
+
+# Local secrets & personal deployment config
+wrangler.local.toml
+.dev.vars
+.env
+.env.*
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,11 @@
+[build]
+  publish = "netlify/public"
+  edge_functions = "netlify/edge-functions"
+
+[template.environment]
+  MCP_AUTH_TOKEN = "必填：自定义高强度鉴权密钥（建议 32 位以上随机字符串），用于 /login 与 Gemini App OAuth 授权"
+  BILI_OWNER_MID = "可选：你的 B 站主号 UID（留空则不设默认私信白名单）"
+  BILI_ALLOW_PUBLIC_COMMENT = "可选：是否允许发公开评论（填 true 开启，默认 false）"
+  BILI_ALLOW_SEND_DM = "可选：是否允许发私信（填 true 开启，默认 false）"
+  BILI_PROXY_URL = "可选：家宽写代理地址（Edge 直连读 B 站通常无需填写，仅高频发评防折叠时可选）"
+  BILI_PROXY_TOKEN = "可选：若填写了 BILI_PROXY_URL，填对应的 x-proxy-token"

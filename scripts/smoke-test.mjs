@@ -1,0 +1,425 @@
+import assert from 'node:assert/strict';
+import worker from '../src/worker.js';
+import { createBiliFetch } from '../src/proxy-fetch.js';
+import { createBiliClient } from '../src/bili/bili-client.js';
+import { createFirestoreStores } from '../src/firestore-adapter.js';
+import { createNetlifyBlobsStores } from '../src/netlify-blobs-adapter.js';
+import { createNodeServer } from '../src/node-server.js';
+
+function makeMockKv() {
+  const map = new Map();
+  return {
+    async get(k) { return map.get(k) ?? null; },
+    async put(k, v) { map.set(k, String(v)); },
+    async delete(k) { map.delete(k); },
+  };
+}
+
+const env = {
+  BILI_KV: makeMockKv(),
+  MCP_AUTH_TOKEN: 'test-secret-token',
+};
+
+// 1. Health check
+const healthRes = await worker.fetch(new Request('https://example.com/health'), env);
+assert.equal(healthRes.status, 200);
+const healthJson = await healthRes.json();
+assert.equal(healthJson.ok, true);
+
+// 2. Unauthorized /mcp should return 401
+const unauthRes = await worker.fetch(new Request('https://example.com/mcp', { method: 'POST' }), env);
+assert.equal(unauthRes.status, 401);
+
+// 3. GET /login renders clean HTML shell without needing query token
+const loginRes = await worker.fetch(new Request('https://example.com/login'), env);
+assert.equal(loginRes.status, 200);
+const loginHtml = await loginRes.text();
+assert.ok(loginHtml.includes('Bilibili MCP Connector'));
+assert.ok(loginHtml.includes('id="tokenInput"'));
+assert.ok(!loginHtml.includes('test-secret-token'));
+
+// 3b. Query token on /api/* must be rejected; Authorization: Bearer must succeed
+const queryTokenRes = await worker.fetch(new Request('https://example.com/api/status?token=test-secret-token'), env);
+assert.equal(queryTokenRes.status, 401);
+const bearerStatusRes = await worker.fetch(
+  new Request('https://example.com/api/status', {
+    headers: { authorization: 'Bearer test-secret-token' },
+  }),
+  env,
+);
+assert.equal(bearerStatusRes.status, 200);
+const bearerStatusJson = await bearerStatusRes.json();
+assert.equal(bearerStatusJson.loggedIn, false);
+
+// 3c. Fail-closed when MCP_AUTH_TOKEN is unset (both /api/* and /media/audio)
+const unsetRes = await worker.fetch(
+  new Request('https://example.com/api/status', {
+    headers: { authorization: 'Bearer anything' },
+  }),
+  { BILI_KV: makeMockKv() },
+);
+assert.equal(unsetRes.status, 401);
+
+const unsetAudioRes = await worker.fetch(
+  new Request(`https://example.com/media/audio?bvid=BV11R3G6VEtu&cid=123&exp=${Date.now() + 60_000}&sig=deadbeef`),
+  { BILI_KV: makeMockKv() },
+);
+assert.equal(unsetAudioRes.status, 403);
+
+// 4. Authorized MCP initialize
+const initRes = await worker.fetch(
+  new Request('https://example.com/mcp', {
+    method: 'POST',
+    headers: {
+      'authorization': 'Bearer test-secret-token',
+      'content-type': 'application/json',
+      'accept': 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'smoke-test', version: '1.0.0' },
+      },
+    }),
+  }),
+  env,
+);
+assert.equal(initRes.status, 200);
+const initText = await initRes.text();
+assert.ok(initText.includes('bili-mcp-worker'), `Unexpected init response: ${initText}`);
+
+// 5. Authorized MCP tools/list
+const listRes = await worker.fetch(
+  new Request('https://example.com/mcp', {
+    method: 'POST',
+    headers: {
+      'authorization': 'Bearer test-secret-token',
+      'content-type': 'application/json',
+      'accept': 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: {},
+    }),
+  }),
+  env,
+);
+assert.equal(listRes.status, 200);
+const listText = await listRes.text();
+for (const tool of ['bili_status', 'bili_read_video', 'bili_search_videos', 'bili_get_user', 'bili_get_inbox', 'bili_like_video', 'bili_like_comment', 'memory_save', 'memory_search']) {
+  assert.ok(listText.includes(tool), `Missing tool ${tool} in tools/list`);
+}
+
+// 6. Call bili_status tool
+const callRes = await worker.fetch(
+  new Request('https://example.com/mcp', {
+    method: 'POST',
+    headers: {
+      'authorization': 'Bearer test-secret-token',
+      'content-type': 'application/json',
+      'accept': 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: {
+        name: 'bili_status',
+        arguments: { verifyOnline: false },
+      },
+    }),
+  }),
+  env,
+);
+assert.equal(callRes.status, 200);
+const callText = await callRes.text();
+assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${callText}`);
+
+// 7. Proxy fetch: read uses BILI_READ_PROXY_URL + BILI_READ_PROXY_TOKEN, falls back to home proxy on 412, writes always go to home proxy
+{
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    const h = new Headers(init.headers);
+    calls.push({ url, method: init.method, target: h.get('x-target-url'), token: h.get('x-proxy-token') });
+    if (url === 'https://read.example.com' && h.get('x-target-url')?.includes('trigger412')) {
+      return new Response('blocked', { status: 412 });
+    }
+    return new Response(JSON.stringify({ ok: true, via: url }), { status: 200 });
+  };
+  const f = createBiliFetch(
+    {
+      BILI_PROXY_URL: 'https://home.example.com',
+      BILI_PROXY_TOKEN: 'home-tok',
+      BILI_READ_PROXY_URL: 'https://read.example.com',
+      BILI_READ_PROXY_TOKEN: 'read-tok',
+    },
+    mockFetch,
+  );
+
+  // 7a. Normal GET uses read proxy with read-tok
+  const r1 = await f('https://api.bilibili.com/x/web-interface/view?bvid=BV1test');
+  assert.equal((await r1.json()).via, 'https://read.example.com');
+  assert.equal(calls.at(-1).token, 'read-tok');
+
+  // 7b. GET hitting 412 on read proxy automatically falls back to home proxy with home-tok
+  const r2 = await f('https://api.bilibili.com/x/web-interface/view?bvid=trigger412');
+  assert.equal((await r2.json()).via, 'https://home.example.com');
+  assert.equal(calls.at(-2).url, 'https://read.example.com');
+  assert.equal(calls.at(-1).url, 'https://home.example.com');
+  assert.equal(calls.at(-1).token, 'home-tok');
+
+  // 7c. POST write always goes straight to home proxy
+  const r3 = await f('https://api.bilibili.com/x/v2/reply/add', { method: 'POST', body: 'a=1' });
+  assert.equal((await r3.json()).via, 'https://home.example.com');
+  assert.equal(calls.at(-1).token, 'home-tok');
+
+  // 7d. Static media CDN (hdslb.com) goes direct first (bypassing Cloud Run)
+  const r4 = await f('https://i0.hdslb.com/bfs/archive/cover.jpg');
+  assert.equal((await r4.json()).via, 'https://i0.hdslb.com/bfs/archive/cover.jpg');
+  assert.equal(calls.at(-1).url, 'https://i0.hdslb.com/bfs/archive/cover.jpg');
+}
+
+// 7e. Audio stream: short direct -> 403 fallback to Cloud Run FFmpeg -> >12MB auto FFmpeg
+{
+  const makePlayRes = (timelengthMs) => new Response(JSON.stringify({
+    code: 0,
+    data: {
+      timelength: timelengthMs,
+      dash: {
+        audio: [{ bandwidth: 64000, mimeType: 'audio/mp4', baseUrl: 'https://upos-sz-mirrorcos.bilivideo.com/test.m4s' }],
+      },
+    },
+  }), { status: 200 });
+
+  let directStatus = 200;
+  let transcodeCalls = 0;
+  const bili = createBiliClient({
+    fetchImpl: async (url) => {
+      if (String(url).includes('/x/player/playurl')) return makePlayRes(60_000); // 1 min (~0.48MB)
+      return new Response('proxy-raw', { status: 200 });
+    },
+    directFetchImpl: async () => new Response('direct-bytes', { status: directStatus }),
+    transcodeAudioImpl: async () => {
+      transcodeCalls++;
+      return new Response('ffmpeg-bytes', { status: 200, headers: { 'content-type': 'audio/mp4' } });
+    },
+  });
+
+  // Short audio succeeds directly (0 transcode calls)
+  const a1 = await bili.fetchAudioStream({ bvid: 'BV11R3G6VEtu', cid: '123456' });
+  assert.equal(a1.headers.get('x-bili-audio-mode'), 'direct');
+  assert.equal(transcodeCalls, 0);
+
+  // Direct CDN 403 falls back to Cloud Run FFmpeg
+  directStatus = 403;
+  const a2 = await bili.fetchAudioStream({ bvid: 'BV11R3G6VEtu', cid: '123456' });
+  assert.equal(a2.headers.get('x-bili-audio-mode'), 'cloudrun-ffmpeg');
+  assert.equal(transcodeCalls, 1);
+
+  // Explicit compress=1 uses Cloud Run FFmpeg directly
+  directStatus = 200;
+  const a3 = await bili.fetchAudioStream({ bvid: 'BV11R3G6VEtu', cid: '123456', compress: true });
+  assert.equal(a3.headers.get('x-bili-audio-mode'), 'cloudrun-ffmpeg');
+  assert.equal(transcodeCalls, 2);
+}
+
+// 7f. getUserProfile parses UID and space.bilibili.com URL cleanly
+{
+  const bili = createBiliClient({
+    fetchImpl: async (url) => {
+      assert.ok(String(url).includes('/x/web-interface/card?mid=123456&photo=false'));
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          follower: 123,
+          archive_count: 4,
+          like_num: 567,
+          card: {
+            mid: '123456',
+            name: '测试UP',
+            sign: '这是个人简介',
+            sex: '保密',
+            face: 'http://i0.hdslb.com/bfs/face/test.jpg',
+            attention: 10,
+            level_info: { current_level: 5 },
+            Official: { title: '知名UP主', desc: '' },
+          },
+        },
+      }), { status: 200 });
+    },
+  });
+  const u = await bili.getUserProfile('https://space.bilibili.com/123456');
+  assert.equal(u.mid, '123456');
+  assert.equal(u.sign, '这是个人简介');
+  assert.equal(u.level, 5);
+  assert.equal(u.stat.fans, 123);
+  assert.equal(u.face, 'https://i0.hdslb.com/bfs/face/test.jpg');
+}
+
+// 8. Firestore REST adapter unit test (mocked Firestore HTTP backend)
+{
+  const docs = new Map();
+  const mockFsFetch = async (url, init = {}) => {
+    const method = (init.method || 'GET').toUpperCase();
+    if (url.endsWith(':runQuery') && method === 'POST') {
+      const q = JSON.parse(init.body).structuredQuery;
+      const col = q.from[0].collectionId;
+      const prefix = `/documents/${col}/`;
+      const matched = [];
+      for (const [k, doc] of docs.entries()) {
+        if (k.includes(prefix)) matched.push({ document: doc });
+      }
+      matched.sort((a, b) => Number(b.document.fields.id.integerValue) - Number(a.document.fields.id.integerValue));
+      return new Response(JSON.stringify(matched.slice(0, q.limit || 20)), { status: 200 });
+    }
+    const key = new URL(url).pathname;
+    if (method === 'PATCH') {
+      const payload = JSON.parse(init.body);
+      docs.set(key, { name: key, fields: payload.fields });
+      return new Response(JSON.stringify({ name: key, fields: payload.fields }), { status: 200 });
+    }
+    if (method === 'GET') {
+      if (!docs.has(key)) return new Response('not found', { status: 404 });
+      return new Response(JSON.stringify(docs.get(key)), { status: 200 });
+    }
+    if (method === 'DELETE') {
+      if (!docs.has(key)) return new Response('not found', { status: 404 });
+      docs.delete(key);
+      return new Response('{}', { status: 200 });
+    }
+    return new Response('bad request', { status: 400 });
+  };
+
+  const { kv, db } = createFirestoreStores({
+    env: { GOOGLE_CLOUD_PROJECT: 'demo-proj', GOOGLE_ACCESS_TOKEN: 'fake-adc' },
+    fetchImpl: mockFsFetch,
+  });
+
+  await kv.put('oauth_access:bili_at_123', '{"ok":true}', { expirationTtl: 3600 });
+  assert.equal(await kv.get('oauth_access:bili_at_123', 'text'), '{"ok":true}');
+  await kv.delete('oauth_access:bili_at_123');
+  assert.equal(await kv.get('oauth_access:bili_at_123', 'text'), null);
+
+  const m1 = await db.saveMemory({ content: 'Cloud Run 台湾区直连测试通过', category: 'bili_video', tags: 'BV11R3G6VEtu' });
+  const m2 = await db.saveMemory({ content: '另一条常规记录', category: 'task_log', tags: 'ops' });
+  const hits = await db.searchMemories({ keyword: '台湾区', category: 'bili_video', limit: 10 });
+  assert.equal(hits.length, 1);
+  assert.equal(hits[0].id, m1.id);
+  const delRes = await db.deleteMemory(m2.id);
+  assert.equal(delRes.deleted, true);
+  assert.equal((await db.deleteMemory(m2.id)).deleted, false);
+}
+
+// 9. Cloud Run Node HTTP server end-to-end test
+{
+  const server = createNodeServer({
+    env: {
+      STORAGE_MODE: 'memory',
+      MCP_AUTH_TOKEN: 'node-test-token',
+    },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const base = `http://127.0.0.1:${port}`;
+  try {
+    const h = await fetch(`${base}/health`);
+    assert.equal(h.status, 200);
+    assert.equal((await h.json()).ok, true);
+
+    const oauthMeta = await fetch(`${base}/.well-known/oauth-authorization-server`, {
+      headers: { 'x-forwarded-proto': 'https', 'x-forwarded-host': 'bili-mcp.asia-east1.run.app' },
+    });
+    assert.equal(oauthMeta.status, 200);
+    const metaJson = await oauthMeta.json();
+    assert.equal(metaJson.authorization_endpoint, 'https://bili-mcp.asia-east1.run.app/oauth/authorize');
+
+    const saveRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer node-test-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/call',
+        params: { name: 'memory_save', arguments: { content: 'Cloud Run MCP 记忆写入测试', category: 'task_log', tags: 'cloudrun' } },
+      }),
+    });
+    assert.equal(saveRes.status, 200);
+    const saveJson = await saveRes.json();
+    assert.ok(saveJson.result.content[0].text.includes('Cloud Run MCP 记忆写入测试'));
+
+    const searchRes = await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer node-test-token',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'tools/call',
+        params: { name: 'memory_search', arguments: { keyword: 'Cloud Run' } },
+      }),
+    });
+    assert.equal(searchRes.status, 200);
+    const searchJson = await searchRes.json();
+    assert.ok(searchJson.result.content[0].text.includes('"count": 1'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+// 10. Netlify Blobs adapter unit test (KV TTL + Memory CRUD + Worker integration)
+{
+  const makeMockBlobStore = () => {
+    const map = new Map();
+    return {
+      async get(k) { return map.has(k) ? map.get(k) : null; },
+      async set(k, v) { map.set(k, String(v)); },
+      async delete(k) { map.delete(k); },
+    };
+  };
+  const { kv, db } = createNetlifyBlobsStores({
+    kvStore: makeMockBlobStore(),
+    memStore: makeMockBlobStore(),
+  });
+
+  await kv.put('oauth_access:bili_at_nf', '{"ok":true}', { expirationTtl: 3600 });
+  assert.equal(await kv.get('oauth_access:bili_at_nf', 'text'), '{"ok":true}');
+  await kv.delete('oauth_access:bili_at_nf');
+  assert.equal(await kv.get('oauth_access:bili_at_nf', 'text'), null);
+
+  const nfEnv = { MCP_AUTH_TOKEN: 'nf-secret', BILI_KV: kv, BILI_DB: db };
+  const saveRes = await worker.fetch(
+    new Request('https://demo.netlify.app/mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer nf-secret', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 21,
+        method: 'tools/call',
+        params: { name: 'memory_save', arguments: { content: 'Netlify Edge Blobs 记忆测试', category: 'bili_video', tags: 'netlify' } },
+      }),
+    }),
+    nfEnv,
+  );
+  assert.equal(saveRes.status, 200);
+  const saveBody = await saveRes.json();
+  assert.ok(saveBody.result.content[0].text.includes('Netlify Edge Blobs 记忆测试'));
+
+  const searchItems = await db.searchMemories({ keyword: 'Netlify', category: 'bili_video' });
+  assert.equal(searchItems.length, 1);
+  const delOut = await db.deleteMemory(searchItems[0].id);
+  assert.equal(delOut.deleted, true);
+  assert.equal((await db.searchMemories({ keyword: 'Netlify' })).length, 0);
+}
+
+console.log('✅ All smoke tests passed!');

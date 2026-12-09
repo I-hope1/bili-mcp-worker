@@ -1,0 +1,417 @@
+import { saveMemory, searchMemories, deleteMemory } from './memory-d1.js';
+
+function parseAllowMids(env) {
+  const raw = String(env.BILI_ALLOW_MIDS || '');
+  const owner = String(env.BILI_OWNER_MID || '').trim();
+  const list = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => /^[1-9]\d{0,19}$/.test(s));
+  if (/^[1-9]\d{0,19}$/.test(owner) && !list.includes(owner)) {
+    list.push(owner);
+  }
+  return list;
+}
+
+export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
+  const ownerMid = String(env.BILI_OWNER_MID || '').trim();
+  const dailyCommentLimit = Math.max(1, Math.min(Number(env.BILI_DAILY_COMMENT_LIMIT) || 50, 100));
+  const hourlyCommentLimit = Math.max(1, Math.min(Number(env.BILI_HOURLY_COMMENT_LIMIT) || 10, 50));
+  const allowSendDm = String(env.BILI_ALLOW_SEND_DM || '').toLowerCase() === 'true';
+  const allowPublicComment = String(env.BILI_ALLOW_PUBLIC_COMMENT || '').toLowerCase() === 'true';
+  const allowedMids = parseAllowMids(env);
+
+  function checkQuietHours() {
+    const bj = bili.getBeijingTimeInfo();
+    if (bj.isQuietHours) {
+      return {
+        ok: false,
+        quietHours: true,
+        beijingTime: bj.hhmm,
+        message: `当前北京时间 ${bj.hhmm}（处于 01:00–07:00 夜间禁用时段），已跳过互动操作。`,
+      };
+    }
+    return null;
+  }
+
+  const tools = [
+    {
+      name: 'bili_status',
+      description: '查看当前 B 站账号连接状态、北京时间夜间静默状态（01:00–07:00）、风控退避状态及点赞/评论配额（只读）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          verifyOnline: { type: 'boolean', description: '是否在线校验登录态，默认 false' },
+        },
+      },
+      handler: async ({ verifyOnline = false } = {}) => {
+        const status = await bili.getStatus({ verifyOnline, ownerMid, dailyCommentLimit });
+        const bj = bili.getBeijingTimeInfo();
+        const lq = bili.getLikeQuotaState({ videoHourlyLimit: 3, videoDailyLimit: 25, commentHourlyLimit: 5, commentDailyLimit: 40 });
+        const cq = bili.getTodayQuota(dailyCommentLimit, hourlyCommentLimit);
+        return {
+          ...status,
+          quietHours: {
+            active: bj.isQuietHours,
+            beijingTime: bj.hhmm,
+            window: '01:00-07:00 (UTC+8)',
+          },
+          commentQuota: {
+            hourly: `${cq.commentsHourlyUsed}/${cq.commentsHourlyLimit}`,
+            daily: `${cq.commentsUsed}/${cq.commentsLimit}`,
+          },
+          likeQuota: {
+            videoHourly: `${lq.videoHourlyUsed}/${lq.videoHourlyLimit}`,
+            videoDaily: `${lq.videoDailyUsed}/${lq.videoDailyLimit}`,
+            commentHourly: `${lq.commentHourlyUsed}/${lq.commentHourlyLimit}`,
+            commentDaily: `${lq.commentDailyUsed}/${lq.commentDailyLimit}`,
+          },
+        };
+      },
+    },
+    {
+      name: 'bili_read_video',
+      description: '读取 B 站视频的标题、UP主、统计、简介、官方/AI 字幕与热门评论（只读）。支持 BV 号、av 号或 bilibili.com / b23.tv 链接。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '视频 BV 号、av 号或完整 bilibili / b23.tv 链接' },
+          visual: { type: 'string', enum: ['auto', 'grid', 'cover', 'none'], description: '画面模式：默认 auto（同时返回字幕与视频关键帧拼图，若无关键帧则自动回退封面）、grid（关键帧拼图）、cover（仅封面）、none（不看图）' },
+          includeAudio: { type: 'boolean', description: '是否返回 B 站 DASH 纯音频流链接与所需请求头，默认 true' },
+          maxSubtitleLines: { type: 'integer', description: '最多返回字幕行数，默认 80' },
+          maxComments: { type: 'integer', description: '最多返回热门评论条数，默认 10' },
+        },
+        required: ['target'],
+      },
+      handler: async ({ target, visual = 'auto', includeAudio = true, maxSubtitleLines = 80, maxComments = 10 }) =>
+        bili.readVideo(target, { visual, includeAudio, maxSubtitleLines, maxComments }),
+    },
+    {
+      name: 'bili_search_videos',
+      description: '按关键词搜索 B 站视频（只读）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '搜索关键词' },
+          page: { type: 'integer', description: '页码，默认 1' },
+          limit: { type: 'integer', description: '返回条数，默认 8' },
+          order: { type: 'string', enum: ['totalrank', 'click', 'pubdate', 'dm', 'stow'], description: '排序方式' },
+        },
+        required: ['keyword'],
+      },
+      handler: async ({ keyword, page = 1, limit = 8, order = 'totalrank' }) =>
+        bili.searchVideos(keyword, { page, limit, order }),
+    },
+    {
+      name: 'bili_get_user',
+      description: '读取指定 B 站用户 / UP 主的昵称、个人简介（签名）、等级、认证信息、粉丝数、投稿数与获赞数（只读）。支持 UID 或 space.bilibili.com 主页链接。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '用户 UID 或 space.bilibili.com 主页链接' },
+        },
+        required: ['target'],
+      },
+      handler: async ({ target }) => bili.getUserProfile(target),
+    },
+    {
+      name: 'bili_get_inbox',
+      description: '读取 B 站收件箱的未读数与最近 @我 / 回复 / 收到赞 通知（只读）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          kind: { type: 'string', enum: ['all', 'at', 'reply', 'like'], description: '通知类型，默认 all' },
+          limit: { type: 'integer', description: '返回条数，默认 15' },
+        },
+      },
+      handler: async ({ kind = 'all', limit = 15 } = {}) => bili.getInbox({ kind, limit }),
+    },
+    {
+      name: 'bili_get_dm_messages',
+      description: '读取与指定 B 站用户的私信历史消息（只读）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          talkerMid: { type: 'string', description: '对方 B 站 UID' },
+          limit: { type: 'integer', description: '最近条数，默认 15' },
+        },
+        required: ['talkerMid'],
+      },
+      handler: async ({ talkerMid, limit = 15 }) => bili.getDmHistory(talkerMid, { limit }),
+    },
+    {
+      name: 'bili_send_dm',
+      description: '向白名单内的 B 站 UID 发送私信文字或配图（受 BILI_ALLOW_SEND_DM 与白名单保护）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          toMid: { type: 'string', description: '收信人 B 站 UID' },
+          text: { type: 'string', description: '私信文本内容（不超过 500 字）' },
+          imageUrl: { type: 'string', description: '可选：公开图片 URL（Worker 拉取后自动上传 B 站图床）' },
+          imageBase64: { type: 'string', description: '可选：图片 Base64 或 data:image/...;base64,...（建议压缩至 500KB 内）' },
+        },
+        required: ['toMid'],
+      },
+      handler: async ({ toMid, text = '', imageUrl = '', imageBase64 = '' }) => {
+        const qh = checkQuietHours();
+        if (qh) return qh;
+        if (!allowSendDm) {
+          return { ok: false, error: '当前配置已关闭私信发送 (BILI_ALLOW_SEND_DM=false)' };
+        }
+        return bili.sendDm({
+          toMid,
+          text,
+          imageUrl,
+          imageBase64,
+          allowedMids: allowedMids.length > 0 ? allowedMids : null,
+        });
+      },
+    },
+    {
+      name: 'bili_reply_comment',
+      description: '在 B 站视频评论区发表评论或回复指定评论（支持附带图片，受北京时间 01:00–07:00 禁用与每日配额保护）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '视频 BV 号、av 号或链接' },
+          message: { type: 'string', description: '评论内容' },
+          replyRpid: { type: 'string', description: '要回复的评论 rpid（留空则发一级评论）' },
+          imageUrl: { type: 'string', description: '可选：公开图片 URL（Worker 自动转存 B 站图床后配图）' },
+          imageBase64: { type: 'string', description: '可选：图片 Base64 或 data:image/...;base64,...（建议在沙盒压缩至 500KB 内）' },
+        },
+        required: ['target', 'message'],
+      },
+      handler: async ({ target, message, replyRpid = '', imageUrl = '', imageBase64 = '' }) => {
+        const qh = checkQuietHours();
+        if (qh) return qh;
+        if (!allowPublicComment) {
+          return { ok: false, error: '公开评论开关未开启 (BILI_ALLOW_PUBLIC_COMMENT=false)' };
+        }
+        return bili.sendComment({
+          bvid: target,
+          message,
+          parent: replyRpid,
+          root: replyRpid,
+          imageUrl,
+          imageBase64,
+          dailyLimit: dailyCommentLimit,
+          hourlyLimit: hourlyCommentLimit,
+        });
+      },
+    },
+    {
+      name: 'bili_like_video',
+      description: '为 B 站视频点赞（串行 3 秒间隔；每小时上限 3 个、全天上限 25 个；北京时间 01:00–07:00 禁用）。请务必先看完视频字幕/详情后再挑最喜欢的视频点赞。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '视频 BV 号、av 号或 bilibili.com 链接' },
+        },
+        required: ['target'],
+      },
+      handler: async ({ target }) => {
+        const qh = checkQuietHours();
+        if (qh) return qh;
+        return bili.likeVideo({ target, hourlyLimit: 3, dailyLimit: 25 });
+      },
+    },
+    {
+      name: 'bili_like_comment',
+      description: '为 B 站视频评论区指定评论点赞（串行 3 秒间隔；每小时上限 5 条、全天上限 40 条；北京时间 01:00–07:00 禁用）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '视频 BV 号、av 号或链接' },
+          rpid: { type: 'string', description: '要点赞的评论 rpid（来自 bili_read_video 返回的热门评论）' },
+        },
+        required: ['target', 'rpid'],
+      },
+      handler: async ({ target, rpid }) => {
+        const qh = checkQuietHours();
+        if (qh) return qh;
+        return bili.likeComment({ target, rpid, hourlyLimit: 5, dailyLimit: 40 });
+      },
+    },
+    {
+      name: 'bili_roam_pick',
+      description: '按关键词随机挑选一个未看过的 B 站视频并读取详情，用于 Gemini Task 定时逛 B 站巡检（北京时间 01:00–07:00 禁用）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keywords: { type: 'array', items: { type: 'string' }, description: '搜索关键词列表' },
+          dailyMax: { type: 'integer', description: '每日最多选题次数，默认 5' },
+          force: { type: 'boolean', description: '是否忽略时间窗口强制触发一次' },
+        },
+      },
+      handler: async ({ keywords = ['AI', '科技'], dailyMax = 5, force = true } = {}) => {
+        const qh = checkQuietHours();
+        if (qh) return qh;
+        return bili.runSilentRoamPick({ enabled: true, roamEnabled: true, roamKeywords: keywords, roamDailyMax: dailyMax }, { force });
+      },
+    },
+    {
+      name: 'memory_save',
+      description: '向 Cloudflare D1 记忆库写入一条记录，供下次 Task 运行时检索。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          content: { type: 'string', description: '要保存的记忆内容' },
+          category: { type: 'string', description: '分类，如 bili_video / bili_dm / task_log' },
+          tags: { type: 'string', description: '逗号分隔标签' },
+        },
+        required: ['content'],
+      },
+      handler: async ({ content, category = 'general', tags = '' }) => ({
+        ok: true,
+        memory: await saveMemory(env.BILI_DB, { content, category, tags }),
+      }),
+    },
+    {
+      name: 'memory_search',
+      description: '从 Cloudflare D1 记忆库检索历史记录，帮助 Gemini Task 模式在多次运行之间保持连续记忆。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: '搜索关键词（留空则返回最新记录）' },
+          category: { type: 'string', description: '按分类筛选，默认 all' },
+          limit: { type: 'integer', description: '返回条数，默认 20' },
+        },
+      },
+      handler: async ({ keyword = '', category = 'all', limit = 20 } = {}) => {
+        const rows = await searchMemories(env.BILI_DB, { keyword, category, limit });
+        return { ok: true, count: rows.length, items: rows };
+      },
+    },
+    {
+      name: 'memory_delete',
+      description: '删除 Cloudflare D1 中指定 ID 的记忆记录。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          id: { type: 'integer', description: '要删除的记忆 ID' },
+        },
+        required: ['id'],
+      },
+      handler: async ({ id }) => ({ ok: true, ...(await deleteMemory(env.BILI_DB, id)) }),
+    },
+  ];
+
+  const toolMap = new Map(tools.map((t) => [t.name, t]));
+
+  async function handleJsonRpc(msg) {
+    const id = msg?.id ?? null;
+    const method = msg?.method;
+
+    if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
+      return null;
+    }
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: msg?.params?.protocolVersion || '2025-03-26',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'bili-mcp-worker', version: '1.0.0' },
+        },
+      };
+    }
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: tools.map(({ name, description, inputSchema }) => ({ name, description, inputSchema })),
+        },
+      };
+    }
+    if (method === 'tools/call') {
+      const name = msg?.params?.name;
+      const args = msg?.params?.arguments || {};
+      const tool = toolMap.get(name);
+      if (!tool) {
+        return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } };
+      }
+      try {
+        const out = await tool.handler(args);
+        if (out?.audio && typeof signAudioUrl === 'function' && out.bvid && out.cid) {
+          const proxyUrl = await signAudioUrl({ bvid: out.bvid, cid: out.cid });
+          if (proxyUrl) {
+            out.audio = {
+              url: proxyUrl,
+              cdnUrl: out.audio.url,
+              mimeType: out.audio.mimeType,
+              codecs: out.audio.codecs,
+              bandwidth: out.audio.bandwidth,
+              ...(out.audio.estimatedBytes ? { estimatedBytes: out.audio.estimatedBytes, estimatedMB: out.audio.estimatedMB } : {}),
+              note: '已启用 Worker 中转音频流，curl -sL 直接下载即可，无需 Referer 或 Cookie（单次上限 25MB，15 分钟内有效）',
+            };
+          }
+        }
+        const content = [];
+        if (out?.visual?.base64 && out?.visual?.mimeType) {
+          const { base64, mimeType, ...visualMeta } = out.visual;
+          const sanitized = { ...out, visual: visualMeta };
+          content.push({ type: 'text', text: JSON.stringify(sanitized, null, 2) });
+          content.push({ type: 'image', data: base64, mimeType });
+        } else {
+          content.push({ type: 'text', text: JSON.stringify(out, null, 2) });
+        }
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content,
+          },
+        };
+      } catch (err) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            isError: true,
+            content: [{ type: 'text', text: JSON.stringify({ ok: false, error: err?.message || String(err) }) }],
+          },
+        };
+      }
+    }
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } };
+  }
+
+  return async function handleRequest(request) {
+    if (request.method === 'GET' || request.method === 'DELETE') {
+      return new Response(null, { status: 405 });
+    }
+    if (request.method !== 'POST') {
+      return new Response('Method Not Allowed', { status: 405 });
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } }), {
+        status: 400,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    if (Array.isArray(body)) {
+      const results = (await Promise.all(body.map(handleJsonRpc))).filter(Boolean);
+      if (results.length === 0) return new Response(null, { status: 202 });
+      return new Response(JSON.stringify(results), {
+        status: 200,
+        headers: { 'content-type': 'application/json; charset=utf-8' },
+      });
+    }
+
+    const res = await handleJsonRpc(body);
+    if (!res) return new Response(null, { status: 202 });
+    return new Response(JSON.stringify(res), {
+      status: 200,
+      headers: { 'content-type': 'application/json; charset=utf-8' },
+    });
+  };
+}

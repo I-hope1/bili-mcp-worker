@@ -1,0 +1,37 @@
+name = "bili-mcp-worker"
+main = "src/worker.js"
+compatibility_date = "2025-05-01"
+compatibility_flags = ["nodejs_compat", "fetch_redirect_error"]
+
+# 1. 使用 Deploy to Cloudflare 按钮会自动创建 KV 与 D1；
+#    本地手动部署建议复制为 wrangler.local.toml（已被 .gitignore 忽略）后使用 npm run deploy:local
+# 2. 创建 KV: npx wrangler kv namespace create BILI_KV
+#    将返回的 id 填入下方
+[[kv_namespaces]]
+binding = "BILI_KV"
+id = "<YOUR_BILI_KV_NAMESPACE_ID>"
+
+# 3. 创建 D1: npx wrangler d1 create bili-memory-db
+#    将返回的 database_id 填入下方，并执行:
+#    npx wrangler d1 migrations apply bili-memory-db --remote
+[[d1_databases]]
+binding = "BILI_DB"
+database_name = "bili-memory-db"
+database_id = "<YOUR_BILI_D1_DATABASE_ID>"
+
+[vars]
+# 可选：允许私信的白名单 UID（逗号分隔），以及主人 UID
+BILI_OWNER_MID = ""
+BILI_ALLOW_MIDS = ""
+# 默认关闭主动写操作，确认需求与风控后再按需开启
+BILI_ALLOW_SEND_DM = "false"
+BILI_ALLOW_PUBLIC_COMMENT = "false"
+BILI_DAILY_COMMENT_LIMIT = "10"
+BILI_HOURLY_COMMENT_LIMIT = "3"
+# 可选：B 站请求转发代理（当 CF Worker 直连 B 站遇 412 时取消注释并填入自有代理地址）
+# BILI_PROXY_URL = "https://your-bili-proxy.example.com"
+# BILI_READ_PROXY_URL = "https://your-bili-read-proxy.example.com"
+# 强烈建议通过 secret 设置鉴权密钥与代理密钥：
+#   npx wrangler secret put MCP_AUTH_TOKEN
+#   npx wrangler secret put BILI_PROXY_TOKEN
+#   npx wrangler secret put BILI_READ_PROXY_TOKEN  # 可选：读代理独立密钥（如 Cloud Run），未设则回退 BILI_PROXY_TOKEN

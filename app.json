@@ -1,0 +1,57 @@
+{
+  "name": "bili-mcp-worker",
+  "description": "Serverless Bilibili MCP Connector & Memory Ledger for Gemini App (Cloud Run + Firestore)",
+  "env": {
+    "MCP_AUTH_TOKEN": {
+      "description": "自定义高强度鉴权密钥（建议 32 位以上随机字符串），用于 /login 扫码页与 Gemini App OAuth 授权",
+      "required": true
+    },
+    "BILI_OWNER_MID": {
+      "description": "可选：你的 B 站主号 UID（用于私信白名单默认放行）",
+      "value": "",
+      "required": false
+    },
+    "BILI_ALLOW_SEND_DM": {
+      "description": "是否允许发送 B 站私信（true/false，默认 false）",
+      "value": "false",
+      "required": false
+    },
+    "BILI_ALLOW_PUBLIC_COMMENT": {
+      "description": "是否允许发表 B 站公开评论（true/false，默认 false）",
+      "value": "false",
+      "required": false
+    },
+    "BILI_DAILY_COMMENT_LIMIT": {
+      "description": "每日评论上限（默认 10）",
+      "value": "10",
+      "required": false
+    },
+    "BILI_HOURLY_COMMENT_LIMIT": {
+      "description": "每小时评论上限（默认 3）",
+      "value": "3",
+      "required": false
+    },
+    "BILI_PROXY_URL": {
+      "description": "可选：家宽写代理 URL（在 asia-east1 台湾区直连读 B 站无需填写，仅高频写操作防折叠时可选）",
+      "value": "",
+      "required": false
+    },
+    "BILI_PROXY_TOKEN": {
+      "description": "可选：若填写了 BILI_PROXY_URL，填对应的 x-proxy-token",
+      "value": "",
+      "required": false
+    }
+  },
+  "options": {
+    "allow-unauthenticated": true,
+    "memory": "256Mi",
+    "cpu": "1"
+  },
+  "hooks": {
+    "precreate": {
+      "commands": [
+        "bash scripts/gcp-setup-firestore.sh"
+      ]
+    }
+  }
+}
