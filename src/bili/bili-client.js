@@ -1768,15 +1768,28 @@ export function createBiliClient({
           referer,
         });
         if (repRes?.code === 0 && repRes?.data) {
-          const mapComment = (r, tag = '') => ({
-            rpid: String(r?.rpid_str ?? r?.rpid ?? ''),
-            mid: String(r?.member?.mid ?? ''),
-            uname: String(r?.member?.uname ?? ''),
-            like: Number(r?.like ?? 0),
-            rcount: Number(r?.rcount ?? 0),
-            message: String(r?.content?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 300),
-            ...(tag ? { tag } : {}),
+          const mapSubReply = (sub) => ({
+            rpid: String(sub?.rpid_str ?? sub?.rpid ?? ''),
+            mid: String(sub?.member?.mid ?? ''),
+            uname: String(sub?.member?.uname ?? ''),
+            like: Number(sub?.like ?? 0),
+            message: String(sub?.content?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 240),
           });
+          const mapComment = (r, tag = '') => {
+            const subReplies = Array.isArray(r?.replies)
+              ? r.replies.slice(0, 3).map(mapSubReply).filter((s) => s.rpid && s.message)
+              : [];
+            return {
+              rpid: String(r?.rpid_str ?? r?.rpid ?? ''),
+              mid: String(r?.member?.mid ?? ''),
+              uname: String(r?.member?.uname ?? ''),
+              like: Number(r?.like ?? 0),
+              rcount: Number(r?.rcount ?? 0),
+              message: String(r?.content?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 300),
+              ...(tag ? { tag } : {}),
+              ...(subReplies.length > 0 ? { replies: subReplies } : {}),
+            };
+          };
           const tops = [
             ...(Array.isArray(repRes.data.top_replies) ? repRes.data.top_replies.map((r) => mapComment(r, '置顶')) : []),
             ...(repRes.data.upper?.top ? [mapComment(repRes.data.upper.top, 'UP置顶')] : []),
@@ -1858,6 +1871,61 @@ export function createBiliClient({
     }
 
     return summary;
+  }
+
+  async function getCommentReplies(rawTarget, { rootRpid = '', page = 1, limit = 20 } = {}) {
+    const cleanRoot = String(rootRpid || '').trim();
+    if (!/^\d{1,25}$/.test(cleanRoot)) {
+      throw new Error('缺少有效的根评论 rootRpid（请从 bili_read_video 返回的 comments[].rpid 获取）');
+    }
+    const resolvedText = await resolveShortUrlIfNeeded(rawTarget);
+    const parsed = parseVideoIdentifier(resolvedText);
+    let bvid = parsed?.bvid || '';
+    let aid = parsed?.aid || '';
+    if (!aid && /^\d{1,15}$/.test(resolvedText.trim())) {
+      aid = resolvedText.trim();
+    }
+    if (!aid && bvid) {
+      const v = await readVideo(bvid, { includeSubtitles: false, includeComments: false, includeDanmaku: false, includeAudio: false });
+      aid = v.aid;
+      bvid = v.bvid || bvid;
+    }
+    if (!aid) {
+      throw new Error('未识别到有效的视频 BV 号、av 号或链接');
+    }
+    const cred = loadStoredCred();
+    const pn = Math.max(1, Math.trunc(Number(page) || 1));
+    const ps = Math.min(30, Math.max(1, Math.trunc(Number(limit) || 20)));
+    const referer = bvid ? `https://www.bilibili.com/video/${bvid}/` : 'https://www.bilibili.com/';
+    const res = await apiGetJson(
+      `${API_ORIGIN}/x/v2/reply/reply?type=1&oid=${encodeURIComponent(aid)}&root=${encodeURIComponent(cleanRoot)}&ps=${ps}&pn=${pn}`,
+      { cred, referer },
+    );
+    if (res?.code !== 0 || !res?.data) {
+      throw new Error(`拉取楼中楼评论失败：${res?.message || `code=${res?.code}`}`);
+    }
+    const mapItem = (r) => ({
+      rpid: String(r?.rpid_str ?? r?.rpid ?? ''),
+      mid: String(r?.member?.mid ?? ''),
+      uname: String(r?.member?.uname ?? ''),
+      like: Number(r?.like ?? 0),
+      message: String(r?.content?.message ?? '').replace(/\s+/g, ' ').trim().slice(0, 300),
+      ...(r?.ctime ? { createdAt: new Date(Number(r.ctime) * 1000).toISOString() } : {}),
+      ...(r?.parent_str || r?.parent ? { parent: String(r.parent_str ?? r.parent) } : {}),
+    });
+    const list = Array.isArray(res.data.replies) ? res.data.replies : [];
+    const total = Number(res.data.page?.count ?? list.length);
+    return {
+      ok: true,
+      bvid,
+      aid,
+      rootRpid: cleanRoot,
+      page: pn,
+      limit: ps,
+      total,
+      ...(res.data.root ? { rootComment: mapItem(res.data.root) } : {}),
+      items: list.slice(0, ps).map(mapItem),
+    };
   }
 
   async function fetchAudioStream({ bvid = '', cid = '', compress = false } = {}) {
@@ -3021,6 +3089,7 @@ export function createBiliClient({
     getUserVideos,
     checkRelation,
     readVideo,
+    getCommentReplies,
     getDanmaku,
     fetchAudioStream,
     searchVideos,

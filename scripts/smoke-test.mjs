@@ -940,4 +940,78 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.ok(orHits[0].content.includes('伪生物'), 'record matching 2/3 terms must rank ahead of 1/3');
 }
 
+// 20. Comment preview sub-replies in readVideo + bili_get_comment_replies pagination
+{
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({ code: 0, data: { isLogin: false } }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/view')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          bvid: 'BV11R3G6VEtu',
+          aid: 111,
+          cid: 222,
+          title: '楼中楼测试视频',
+          duration: 60,
+          owner: { mid: 1, name: 'TestUP' },
+          stat: { view: 100, like: 10, coin: 2, favorite: 3, reply: 20, danmaku: 0 },
+          pages: [{ cid: 222, part: 'P1', duration: 60 }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/v2/reply/reply')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          page: { num: 1, size: 20, count: 12 },
+          root: { rpid_str: '9001', member: { mid: 10, uname: '层主' }, like: 88, content: { message: '主评论' }, ctime: 1700000000 },
+          replies: [
+            { rpid_str: '9002', parent_str: '9001', member: { mid: 11, uname: '路人甲' }, like: 5, content: { message: '楼中楼第一条' }, ctime: 1700000060 },
+            { rpid_str: '9003', parent_str: '9002', member: { mid: 12, uname: '路人乙' }, like: 2, content: { message: '回复 @路人甲 :同意' }, ctime: 1700000120 },
+          ],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/v2/reply?')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          replies: [
+            {
+              rpid_str: '9001',
+              member: { mid: 10, uname: '层主' },
+              like: 88,
+              rcount: 12,
+              content: { message: '主评论' },
+              replies: [
+                { rpid_str: '9002', member: { mid: 11, uname: '路人甲' }, like: 5, content: { message: '楼中楼第一条' } },
+              ],
+            },
+          ],
+        },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, throttleGapMs: 0 });
+  const rv = await bili.readVideo('BV11R3G6VEtu', { visual: 'none', includeAudio: false, includeDanmaku: false, maxComments: 5 });
+  assert.equal(rv.comments[0].rpid, '9001');
+  assert.equal(rv.comments[0].replies.length, 1);
+  assert.equal(rv.comments[0].replies[0].rpid, '9002');
+  assert.equal(rv.comments[0].replies[0].message, '楼中楼第一条');
+
+  const thread = await bili.getCommentReplies('BV11R3G6VEtu', { rootRpid: '9001', page: 1, limit: 10 });
+  assert.equal(thread.ok, true);
+  assert.equal(thread.total, 12);
+  assert.equal(thread.rootComment.uname, '层主');
+  assert.equal(thread.items.length, 2);
+  assert.equal(thread.items[1].parent, '9002');
+}
+
 console.log('✅ All smoke tests passed!');

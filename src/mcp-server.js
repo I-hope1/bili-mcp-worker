@@ -110,6 +110,22 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         bili.getDanmaku(target, { page, startSec, endSec, keyword, limit, sampling }),
     },
     {
+      name: 'bili_get_comment_replies',
+      description: '展开指定 B 站视频某条主评论下的「楼中楼」子回复列表（只读），支持分页拉取完整讨论串。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '视频 BV 号、av 号或完整 bilibili / b23.tv 链接' },
+          rootRpid: { type: 'string', description: '根评论（一级评论）的 rpid，可从 bili_read_video 的 comments[].rpid 获取' },
+          page: { type: 'integer', description: '楼中楼页码，默认 1' },
+          limit: { type: 'integer', description: '每页条数，默认 20（上限 30）' },
+        },
+        required: ['target', 'rootRpid'],
+      },
+      handler: async ({ target, rootRpid, page = 1, limit = 20 }) =>
+        bili.getCommentReplies(target, { rootRpid, page, limit }),
+    },
+    {
       name: 'bili_search_videos',
       description: '按关键词搜索 B 站视频（只读）。',
       inputSchema: {
@@ -231,13 +247,14 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         properties: {
           target: { type: 'string', description: '视频 BV 号、av 号或链接' },
           message: { type: 'string', description: '评论内容' },
-          replyRpid: { type: 'string', description: '要回复的评论 rpid（留空则发一级评论）' },
+          replyRpid: { type: 'string', description: '要回复的评论 rpid（留空则发一级评论；回复楼中楼子评论时填该子评论的 rpid）' },
+          rootRpid: { type: 'string', description: '可选：回复楼中楼子评论时对应的根评论 rpid（不填时默认与 replyRpid 相同）' },
           imageUrl: { type: 'string', description: '可选：公开图片 URL（Worker 自动转存 B 站图床后配图）' },
           imageBase64: { type: 'string', description: '可选：图片 Base64 或 data:image/...;base64,...（建议在沙盒压缩至 500KB 内）' },
         },
         required: ['target', 'message'],
       },
-      handler: async ({ target, message, replyRpid = '', imageUrl = '', imageBase64 = '' }) => {
+      handler: async ({ target, message, replyRpid = '', rootRpid = '', imageUrl = '', imageBase64 = '' }) => {
         const qh = checkQuietHours();
         if (qh) return qh;
         if (!allowPublicComment) {
@@ -247,7 +264,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           bvid: target,
           message,
           parent: replyRpid,
-          root: replyRpid,
+          root: rootRpid || replyRpid,
           imageUrl,
           imageBase64,
           dailyLimit: dailyCommentLimit,
