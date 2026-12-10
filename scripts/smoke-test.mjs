@@ -854,11 +854,15 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   const sampleXml = `<?xml version="1.0" encoding="UTF-8"?><i>
     <d p="5.2,1,25,16777215,1700000001,0,abc,1">前方高能 &amp; 核能</d>
     <d p="16.1,1,25,16777215,1700000002,0,abc,2">哈哈哈哈</d>
-    <d p="17.5,1,25,16777215,1700000003,0,abc,3">哈哈哈哈</d>
-    <d p="18.0,1,25,16777215,1700000004,0,abc,4">哈哈哈哈</d>
-    <d p="19.3,1,25,16777215,1700000005,0,abc,5">设计师出来挨打</d>
-    <d p="22.8,1,25,16777215,1700000006,0,abc,6">&lt;名场面&gt; 设计师出来挨打</d>
-    <d p="95.0,1,25,16777215,1700000007,0,abc,7">结尾再来一波</d>
+    <d p="17.5,1,25,16777215,1700000003,0,abc,3">哈哈哈哈哈！</d>
+    <d p="18.0,1,25,16777215,1700000004,0,abc,4">《哈哈哈哈》</d>
+    <d p="18.5,1,25,16777215,1700000005,0,abc,5">?????????????????????????</d>
+    <d p="18.8,1,25,16777215,1700000006,0,abc,6">？？？</d>
+    <d p="19.1,1,25,16777215,1700000007,0,abc,7">？？？？？</d>
+    <d p="19.3,1,25,16777215,1700000008,0,abc,8">设计师出来挨打！</d>
+    <d p="20.1,1,25,16777215,1700000009,0,abc,9">设计师出来挨打</d>
+    <d p="22.8,1,25,16777215,1700000010,0,abc,10">&lt;名场面&gt; 设计师出来挨打</d>
+    <d p="95.0,1,25,16777215,1700000011,0,abc,11">结尾再来一波</d>
   </i>`;
   const compressed = zlib.deflateRawSync(Buffer.from(sampleXml, 'utf8'));
 
@@ -890,17 +894,25 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
 
   const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, throttleGapMs: 0 });
   const rv = await bili.readVideo('BV11R3G6VEtu', { visual: 'none', includeAudio: false, includeComments: false, maxDanmaku: 10 });
-  assert.equal(rv.danmaku.totalFetched, 7);
-  assert.equal(rv.danmaku.hotPhrases[0].text, '哈哈哈哈');
-  assert.equal(rv.danmaku.hotPhrases[0].count, 3);
+  assert.equal(rv.danmaku.totalFetched, 11);
+  assert.equal(rv.danmaku.foldedCount, 6, 'punctuation and repeated-char variants must fold cleanly');
+  const hotTexts = new Map(rv.danmaku.hotPhrases.map((h) => [h.text, h.count]));
+  assert.equal(hotTexts.get('哈哈哈哈'), 3, '哈哈哈哈 / 哈哈哈哈哈！ / 《哈哈哈哈》 must merge');
+  assert.equal(hotTexts.get('？？？'), 3, 'all question-mark spam lengths must merge into concise ？？？');
   assert.equal(rv.danmaku.peakMoments[0].range, '00:15-00:30');
-  assert.equal(rv.danmaku.peakMoments[0].count, 5);
+  assert.equal(rv.danmaku.peakMoments[0].count, 9);
+  assert.ok(rv.danmaku.peakMoments[0].samples.some((s) => s.includes('？？？ (×3)')));
   assert.equal(rv.danmaku.samples[0].text, '前方高能 & 核能');
+  const foldedHaha = rv.danmaku.samples.find((s) => s.text === '哈哈哈哈');
+  assert.equal(foldedHaha.repeat, 3);
 
   const dmFiltered = await bili.getDanmaku('BV11R3G6VEtu', { startSec: 15, endSec: 30, keyword: '设计师', sampling: 'chronological' });
   assert.equal(dmFiltered.ok, true);
-  assert.equal(dmFiltered.totalFetched, 7);
-  assert.equal(dmFiltered.matchedCount, 2);
+  assert.equal(dmFiltered.totalFetched, 11);
+  assert.equal(dmFiltered.matchedCount, 3);
+  assert.equal(dmFiltered.items.length, 2, '设计师出来挨打！ and 设计师出来挨打 must fold into 1 item with repeat=2');
+  assert.equal(dmFiltered.items[0].text, '设计师出来挨打');
+  assert.equal(dmFiltered.items[0].repeat, 2);
   assert.equal(dmFiltered.items[1].text, '<名场面> 设计师出来挨打');
 }
 

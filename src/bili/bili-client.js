@@ -1456,21 +1456,51 @@ export function createBiliClient({
     return items;
   }
 
+  function canonicalizeDanmakuText(raw) {
+    const nfkc = String(raw || '').normalize('NFKC').toLowerCase().trim();
+    if (!nfkc) return '';
+    const stripped = nfkc
+      .replace(/[\s!?,.;:~`'"()\[\]{}<>《》【】「」『』、。，！？；：·…—\-_+*\/\\|]+/g, '')
+      .replace(/(.)\1{2,}/gu, '$1$1');
+    if (stripped.length > 0) return stripped;
+    const sym = nfkc.replace(/\s+/g, '');
+    if (/^[?]+$/.test(sym)) return '?';
+    if (/^[!]+$/.test(sym)) return '!';
+    if (/^[.。…]+$/.test(sym)) return '.';
+    if (/^[~～]+$/.test(sym)) return '~';
+    return sym.replace(/(.)\1{2,}/gu, '$1$1');
+  }
+
+  function pickCleanerDanmakuDisplay(curText, nextText) {
+    const a = String(curText || '').trim();
+    const b = String(nextText || '').trim();
+    if (!a) return b;
+    if (!b) return a;
+    // Prefer concise readable variants (avoid 50-char "??????..." walls while keeping >=2 chars when possible)
+    const aGood = a.length >= 2 && a.length <= 24;
+    const bGood = b.length >= 2 && b.length <= 24;
+    if (aGood && !bGood) return a;
+    if (bGood && !aGood) return b;
+    return b.length < a.length ? b : a;
+  }
+
   function summarizeDanmakuList(items, { sampleLimit = 30, sampling = 'even', topPhrasesLimit = 8, peaksLimit = 3 } = {}) {
     const list = Array.isArray(items) ? items : [];
-    // 1. High-frequency repeated phrases (memes / 刷屏梗)
+    const enriched = list.map((it) => ({
+      ...it,
+      canon: canonicalizeDanmakuText(it.text) || it.text.trim().toLowerCase(),
+    }));
+
+    // 1. High-frequency repeated phrases (memes / 刷屏梗，含标点与重复字变体合并)
     const freqMap = new Map();
-    for (const it of list) {
-      const norm = it.text
-        .toLowerCase()
-        .replace(/[\s!！?？。，,.~～、()（）《》【】「」]+/g, ' ')
-        .trim();
-      if (norm.length < 2) continue;
-      const entry = freqMap.get(norm);
+    for (const it of enriched) {
+      if (!it.canon) continue;
+      const entry = freqMap.get(it.canon);
       if (entry) {
         entry.count += 1;
+        entry.text = pickCleanerDanmakuDisplay(entry.text, it.text);
       } else {
-        freqMap.set(norm, { text: it.text, count: 1 });
+        freqMap.set(it.canon, { text: it.text, count: 1 });
       }
     }
     const hotPhrases = [...freqMap.values()]
@@ -1478,19 +1508,23 @@ export function createBiliClient({
       .sort((a, b) => b.count - a.count)
       .slice(0, topPhrasesLimit);
 
-    // 2. High-energy dense 15-second peak windows
+    // 2. High-energy dense 15-second peak windows (with per-window canonical deduplication & folding)
     const bucketSec = 15;
     const buckets = new Map();
-    for (const it of list) {
+    for (const it of enriched) {
       const bIdx = Math.floor(it.timeSec / bucketSec);
       let b = buckets.get(bIdx);
       if (!b) {
-        b = { bIdx, count: 0, samples: [] };
+        b = { bIdx, count: 0, groups: new Map() };
         buckets.set(bIdx, b);
       }
       b.count += 1;
-      if (b.samples.length < 4 && !b.samples.includes(it.text)) {
-        b.samples.push(it.text);
+      const g = b.groups.get(it.canon);
+      if (g) {
+        g.count += 1;
+        g.text = pickCleanerDanmakuDisplay(g.text, it.text);
+      } else {
+        b.groups.set(it.canon, { text: it.text, count: 1, firstTimeSec: it.timeSec });
       }
     }
     const peakMoments = [...buckets.values()]
@@ -1500,47 +1534,93 @@ export function createBiliClient({
       .map((b) => {
         const startSec = b.bIdx * bucketSec;
         const endSec = startSec + bucketSec;
+        const rankedSamples = [...b.groups.values()]
+          .sort((a, b) => (b.count - a.count) || (a.firstTimeSec - b.firstTimeSec))
+          .slice(0, 4)
+          .map((g) => (g.count > 1 ? `${g.text} (×${g.count})` : g.text));
         return {
           range: `${formatSecLabel(startSec)}-${formatSecLabel(endSec)}`,
           startSec,
           endSec,
           count: b.count,
-          samples: b.samples,
+          samples: rankedSamples,
         };
       });
 
-    // 3. Timeline sampling (even coverage or chronological)
+    // 3. Fold local spam variants (same canonical key within 20s window -> 1 entry with repeat count)
+    const foldWindowSec = 20;
+    const folded = [];
+    const recentByCanon = new Map();
+    for (const it of enriched) {
+      const prev = recentByCanon.get(it.canon);
+      if (prev && (it.timeSec - prev.lastTimeSec) <= foldWindowSec) {
+        prev.repeat += 1;
+        prev.lastTimeSec = it.timeSec;
+        prev.text = pickCleanerDanmakuDisplay(prev.text, it.text);
+      } else {
+        const node = {
+          time: it.time,
+          timeSec: it.timeSec,
+          lastTimeSec: it.timeSec,
+          text: it.text,
+          canon: it.canon,
+          repeat: 1,
+        };
+        folded.push(node);
+        recentByCanon.set(it.canon, node);
+      }
+    }
+
+    // 4. Timeline sampling over folded stream (even coverage deduplicating global canonical spam, or chronological)
     const cap = Math.max(0, Math.min(200, Math.trunc(Number(sampleLimit) || 0)));
     let picked = [];
-    if (cap > 0 && list.length > 0) {
-      if (sampling === 'chronological' || list.length <= cap) {
-        picked = list.slice(0, cap);
+    if (cap > 0 && folded.length > 0) {
+      if (sampling === 'chronological' || folded.length <= cap) {
+        picked = folded.slice(0, cap);
       } else {
-        const seenInBucket = new Set();
-        const step = list.length / cap;
+        const seenCanon = new Set();
+        const step = folded.length / cap;
         for (let i = 0; i < cap; i += 1) {
-          const baseIdx = Math.min(list.length - 1, Math.floor(i * step));
-          let chosen = list[baseIdx];
-          // Try a couple neighbors if exact same text was just picked
-          for (let offset = 0; offset <= 3 && baseIdx + offset < list.length; offset += 1) {
-            const cand = list[baseIdx + offset];
-            const key = `${Math.floor(cand.timeSec / 10)}:${cand.text}`;
-            if (!seenInBucket.has(key)) {
+          const baseIdx = Math.min(folded.length - 1, Math.floor(i * step));
+          let chosen = null;
+          const searchRadius = Math.max(4, Math.ceil(step));
+          for (let offset = 0; offset <= searchRadius && baseIdx + offset < folded.length; offset += 1) {
+            const cand = folded[baseIdx + offset];
+            if (!seenCanon.has(cand.canon)) {
               chosen = cand;
-              seenInBucket.add(key);
+              seenCanon.add(cand.canon);
               break;
             }
           }
-          picked.push(chosen);
+          if (!chosen) {
+            for (let offset = 1; offset <= searchRadius && baseIdx - offset >= 0; offset += 1) {
+              const cand = folded[baseIdx - offset];
+              if (!seenCanon.has(cand.canon)) {
+                chosen = cand;
+                seenCanon.add(cand.canon);
+                break;
+              }
+            }
+          }
+          if (chosen) {
+            picked.push(chosen);
+          }
         }
+        picked.sort((a, b) => a.timeSec - b.timeSec);
       }
     }
 
     return {
       totalFetched: list.length,
+      foldedCount: folded.length,
       ...(hotPhrases.length > 0 ? { hotPhrases } : {}),
       ...(peakMoments.length > 0 ? { peakMoments } : {}),
-      samples: picked.map((x) => ({ time: x.time, timeSec: x.timeSec, text: x.text })),
+      samples: picked.map((x) => ({
+        time: x.time,
+        timeSec: x.timeSec,
+        text: x.text,
+        ...(x.repeat > 1 ? { repeat: x.repeat } : {}),
+      })),
     };
   }
 
