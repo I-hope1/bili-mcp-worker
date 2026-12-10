@@ -711,4 +711,55 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.deepEqual(metaSheet2.visual.images[0].timestampsSec, [20, 25, 30]);
 }
 
+// 15. Video & comment like quota isolation + date regression guard on merge-on-flush
+{
+  const kv = makeMockKv();
+  const fixedNow = () => Date.parse('2026-12-10T04:00:00Z'); // 2026-12-10T12 UTC+8
+  // Seed legacy key with yesterday's video likes and today's comment likes
+  await kv.put('bili-like-quota.json', JSON.stringify({
+    videoDaily: { date: '2026-12-09', count: 18 },
+    videoHourly: { hourKey: '2026-12-09T21', count: 1 },
+    commentDaily: { date: '2026-12-10', count: 5 },
+    commentHourly: { hourKey: '2026-12-10T12', count: 1 },
+  }));
+  await kv.put('bili-credentials.json', JSON.stringify({
+    sessdata: 'dummy_sess_1234567890',
+    bili_jct: '0123456789abcdef0123456789abcdef',
+    mid: '123456',
+  }));
+
+  const okLikeFetch = async () => new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+
+  // Simulate parallel requests loading KV at the exact same time
+  const reqA = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const reqB = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const biliA = createBiliClient({ storage: reqA.store, fetchImpl: okLikeFetch, now: fixedNow, throttleGapMs: 0 });
+  const biliB = createBiliClient({ storage: reqB.store, fetchImpl: okLikeFetch, now: fixedNow, throttleGapMs: 0 });
+
+  await biliA.likeVideo({ target: 'BV11R3G6VEtu' });
+  await reqA.flush();
+  await biliB.likeComment({ oid: '12345', rpid: '67890' });
+  await reqB.flush();
+
+  // Verify neither overwrote the other and legacy comment count was inherited
+  const reqC = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const biliC = createBiliClient({ storage: reqC.store, now: fixedNow });
+  const lq = biliC.getLikeQuotaState();
+  assert.equal(lq.videoDailyUsed, 1, 'video daily like count must persist after parallel comment like');
+  assert.equal(lq.videoHourlyUsed, 1, 'video hourly like count must persist after parallel comment like');
+  assert.equal(lq.commentDailyUsed, 6, 'comment daily like count must inherit legacy 5 + 1');
+  assert.equal(lq.commentHourlyUsed, 2, 'comment hourly like count must inherit legacy 1 + 1');
+
+  // Verify stale date in local flush cannot regress newer remote date
+  const staleReq = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  staleReq.store.setJson('bili-video-like-quota.json', {
+    daily: { date: '2026-12-09', count: 99 },
+    hourly: { hourKey: '2026-12-09T23', count: 99 },
+  });
+  await staleReq.flush();
+  const afterStale = JSON.parse(await kv.get('bili-video-like-quota.json', 'text'));
+  assert.equal(afterStale.daily.date, '2026-12-10', 'stale date must never overwrite newer remote date');
+  assert.equal(afterStale.daily.count, 1);
+}
+
 console.log('✅ All smoke tests passed!');

@@ -465,6 +465,8 @@ export function createBiliClient({
   const cursorFile = () => 'bili-cursors.json';
   const quotaFile = () => 'bili-quota.json';
   const likeQuotaFile = () => 'bili-like-quota.json';
+  const videoLikeQuotaFile = () => 'bili-video-like-quota.json';
+  const commentLikeQuotaFile = () => 'bili-comment-like-quota.json';
   const runtimeStateFile = () => 'bili-runtime-state.json';
   const picCacheFile = () => 'bili-pic-uploads.json';
   const roamFile = () => 'bili-roam.json';
@@ -1006,30 +1008,41 @@ export function createBiliClient({
 
   function getLikeQuotaState(limits = {}) {
     const bj = getBeijingTimeInfo();
-    const raw = readJsonSafe(storage, likeQuotaFile(), {}) || {};
+    const legacy = readJsonSafe(storage, likeQuotaFile(), {}) || {};
+    const videoRaw = readJsonSafe(storage, videoLikeQuotaFile(), {}) || {};
+    const commentRaw = readJsonSafe(storage, commentLikeQuotaFile(), {}) || {};
+    const pickCount = (primaryBucket, legacyBucket, field, target) => {
+      const p = primaryBucket?.[field] === target ? (Number(primaryBucket.count) || 0) : 0;
+      const l = legacyBucket?.[field] === target ? (Number(legacyBucket.count) || 0) : 0;
+      return Math.max(p, l);
+    };
     return {
       bj,
-      videoDailyUsed: raw.videoDaily?.date === bj.date ? (Number(raw.videoDaily.count) || 0) : 0,
-      videoHourlyUsed: raw.videoHourly?.hourKey === bj.hourKey ? (Number(raw.videoHourly.count) || 0) : 0,
-      commentDailyUsed: raw.commentDaily?.date === bj.date ? (Number(raw.commentDaily.count) || 0) : 0,
-      commentHourlyUsed: raw.commentHourly?.hourKey === bj.hourKey ? (Number(raw.commentHourly.count) || 0) : 0,
+      videoDailyUsed: pickCount(videoRaw.daily, legacy.videoDaily, 'date', bj.date),
+      videoHourlyUsed: pickCount(videoRaw.hourly, legacy.videoHourly, 'hourKey', bj.hourKey),
+      commentDailyUsed: pickCount(commentRaw.daily, legacy.commentDaily, 'date', bj.date),
+      commentHourlyUsed: pickCount(commentRaw.hourly, legacy.commentHourly, 'hourKey', bj.hourKey),
       videoHourlyLimit: Number(limits.videoHourlyLimit) || 3,
       videoDailyLimit: Number(limits.videoDailyLimit) || 25,
       commentHourlyLimit: Number(limits.commentHourlyLimit) || 5,
       commentDailyLimit: Number(limits.commentDailyLimit) || 40,
-      raw,
+      raw: { legacy, videoRaw, commentRaw },
     };
   }
 
   function incrementLikeQuota(kind) {
     const st = getLikeQuotaState();
-    const next = {
-      videoDaily: kind === 'video' ? { date: st.bj.date, count: st.videoDailyUsed + 1 } : (st.raw.videoDaily || { date: st.bj.date, count: 0 }),
-      videoHourly: kind === 'video' ? { hourKey: st.bj.hourKey, count: st.videoHourlyUsed + 1 } : (st.raw.videoHourly || { hourKey: st.bj.hourKey, count: 0 }),
-      commentDaily: kind === 'comment' ? { date: st.bj.date, count: st.commentDailyUsed + 1 } : (st.raw.commentDaily || { date: st.bj.date, count: 0 }),
-      commentHourly: kind === 'comment' ? { hourKey: st.bj.hourKey, count: st.commentHourlyUsed + 1 } : (st.raw.commentHourly || { hourKey: st.bj.hourKey, count: 0 }),
-    };
-    atomicWriteSecretJson(storage, likeQuotaFile(), next);
+    if (kind === 'video') {
+      atomicWriteSecretJson(storage, videoLikeQuotaFile(), {
+        daily: { date: st.bj.date, count: st.videoDailyUsed + 1 },
+        hourly: { hourKey: st.bj.hourKey, count: st.videoHourlyUsed + 1 },
+      });
+    } else if (kind === 'comment') {
+      atomicWriteSecretJson(storage, commentLikeQuotaFile(), {
+        daily: { date: st.bj.date, count: st.commentDailyUsed + 1 },
+        hourly: { hourKey: st.bj.hourKey, count: st.commentHourlyUsed + 1 },
+      });
+    }
   }
 
   // ── 状态与互关体检 ─────────────────────────────────────────────────────────

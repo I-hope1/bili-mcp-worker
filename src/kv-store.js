@@ -7,6 +7,8 @@ const STATE_KEYS = [
   'bili-cursors.json',
   'bili-quota.json',
   'bili-like-quota.json',
+  'bili-video-like-quota.json',
+  'bili-comment-like-quota.json',
   'bili-runtime-state.json',
   'bili-pic-uploads.json',
   'bili-roam.json',
@@ -79,6 +81,17 @@ function safeParseJson(text) {
   }
 }
 
+function pickNewerBucket(r, l, field) {
+  if (!r) return l;
+  if (!l) return r;
+  const rf = String(r[field] || '');
+  const lf = String(l[field] || '');
+  if (rf === lf) {
+    return { ...l, count: Math.max(Number(r.count) || 0, Number(l.count) || 0) };
+  }
+  return rf > lf ? r : l;
+}
+
 function mergeQuotaValue(key, remoteText, localText) {
   const remote = safeParseJson(remoteText);
   const local = safeParseJson(localText);
@@ -86,27 +99,39 @@ function mergeQuotaValue(key, remoteText, localText) {
 
   if (key === 'bili-quota.json') {
     const merged = { ...local };
-    if (remote.date === local.date) {
+    const rDate = String(remote.date || '');
+    const lDate = String(local.date || '');
+    if (rDate === lDate) {
       merged.comments = Math.max(Number(remote.comments) || 0, Number(local.comments) || 0);
+    } else if (rDate > lDate) {
+      merged.date = remote.date;
+      merged.comments = Number(remote.comments) || 0;
     }
-    if (remote.hourKey === local.hourKey) {
+    const rHour = String(remote.hourKey || '');
+    const lHour = String(local.hourKey || '');
+    if (rHour === lHour) {
       merged.hourlyComments = Math.max(Number(remote.hourlyComments) || 0, Number(local.hourlyComments) || 0);
+    } else if (rHour > lHour) {
+      merged.hourKey = remote.hourKey;
+      merged.hourlyComments = Number(remote.hourlyComments) || 0;
     }
     return JSON.stringify(merged, null, 2);
   }
 
-  if (key === 'bili-like-quota.json') {
-    const mergeBucket = (r, l, field) => {
-      if (r && l && r[field] === l[field]) {
-        return { ...l, count: Math.max(Number(r.count) || 0, Number(l.count) || 0) };
-      }
-      return l || r;
-    };
+  if (key === 'bili-video-like-quota.json' || key === 'bili-comment-like-quota.json') {
     const merged = {
-      videoDaily: mergeBucket(remote.videoDaily, local.videoDaily, 'date'),
-      videoHourly: mergeBucket(remote.videoHourly, local.videoHourly, 'hourKey'),
-      commentDaily: mergeBucket(remote.commentDaily, local.commentDaily, 'date'),
-      commentHourly: mergeBucket(remote.commentHourly, local.commentHourly, 'hourKey'),
+      daily: pickNewerBucket(remote.daily, local.daily, 'date'),
+      hourly: pickNewerBucket(remote.hourly, local.hourly, 'hourKey'),
+    };
+    return JSON.stringify(merged, null, 2);
+  }
+
+  if (key === 'bili-like-quota.json') {
+    const merged = {
+      videoDaily: pickNewerBucket(remote.videoDaily, local.videoDaily, 'date'),
+      videoHourly: pickNewerBucket(remote.videoHourly, local.videoHourly, 'hourKey'),
+      commentDaily: pickNewerBucket(remote.commentDaily, local.commentDaily, 'date'),
+      commentHourly: pickNewerBucket(remote.commentHourly, local.commentHourly, 'hourKey'),
     };
     return JSON.stringify(merged, null, 2);
   }
@@ -125,7 +150,13 @@ function mergeQuotaValue(key, remoteText, localText) {
   return localText;
 }
 
-const MERGE_ON_FLUSH_KEYS = new Set(['bili-quota.json', 'bili-like-quota.json', 'bili-runtime-state.json']);
+const MERGE_ON_FLUSH_KEYS = new Set([
+  'bili-quota.json',
+  'bili-like-quota.json',
+  'bili-video-like-quota.json',
+  'bili-comment-like-quota.json',
+  'bili-runtime-state.json',
+]);
 
 /**
  * Load all Bilibili state keys from KV/Firestore/Blobs into a synchronous in-memory
