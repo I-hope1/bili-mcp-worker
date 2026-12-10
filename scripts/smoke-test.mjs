@@ -715,12 +715,14 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
 {
   const kv = makeMockKv();
   const fixedNow = () => Date.parse('2026-12-10T04:00:00Z'); // 2026-12-10T12 UTC+8
-  // Seed legacy key with yesterday's video likes and today's comment likes
-  await kv.put('bili-like-quota.json', JSON.stringify({
-    videoDaily: { date: '2026-12-09', count: 18 },
-    videoHourly: { hourKey: '2026-12-09T21', count: 1 },
-    commentDaily: { date: '2026-12-10', count: 5 },
-    commentHourly: { hourKey: '2026-12-10T12', count: 1 },
+  // Seed isolated keys with yesterday's video likes and today's comment likes
+  await kv.put('bili-video-like-quota.json', JSON.stringify({
+    daily: { date: '2026-12-09', count: 18 },
+    hourly: { hourKey: '2026-12-09T21', count: 1 },
+  }));
+  await kv.put('bili-comment-like-quota.json', JSON.stringify({
+    daily: { date: '2026-12-10', count: 5 },
+    hourly: { hourKey: '2026-12-10T12', count: 1 },
   }));
   await kv.put('bili-credentials.json', JSON.stringify({
     sessdata: 'dummy_sess_1234567890',

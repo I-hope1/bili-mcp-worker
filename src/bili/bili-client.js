@@ -464,7 +464,6 @@ export function createBiliClient({
   const devIdFile = () => 'bili-dev-id';
   const cursorFile = () => 'bili-cursors.json';
   const quotaFile = () => 'bili-quota.json';
-  const likeQuotaFile = () => 'bili-like-quota.json';
   const videoLikeQuotaFile = () => 'bili-video-like-quota.json';
   const commentLikeQuotaFile = () => 'bili-comment-like-quota.json';
   const runtimeStateFile = () => 'bili-runtime-state.json';
@@ -1008,25 +1007,19 @@ export function createBiliClient({
 
   function getLikeQuotaState(limits = {}) {
     const bj = getBeijingTimeInfo();
-    const legacy = readJsonSafe(storage, likeQuotaFile(), {}) || {};
     const videoRaw = readJsonSafe(storage, videoLikeQuotaFile(), {}) || {};
     const commentRaw = readJsonSafe(storage, commentLikeQuotaFile(), {}) || {};
-    const pickCount = (primaryBucket, legacyBucket, field, target) => {
-      const p = primaryBucket?.[field] === target ? (Number(primaryBucket.count) || 0) : 0;
-      const l = legacyBucket?.[field] === target ? (Number(legacyBucket.count) || 0) : 0;
-      return Math.max(p, l);
-    };
     return {
       bj,
-      videoDailyUsed: pickCount(videoRaw.daily, legacy.videoDaily, 'date', bj.date),
-      videoHourlyUsed: pickCount(videoRaw.hourly, legacy.videoHourly, 'hourKey', bj.hourKey),
-      commentDailyUsed: pickCount(commentRaw.daily, legacy.commentDaily, 'date', bj.date),
-      commentHourlyUsed: pickCount(commentRaw.hourly, legacy.commentHourly, 'hourKey', bj.hourKey),
+      videoDailyUsed: videoRaw.daily?.date === bj.date ? (Number(videoRaw.daily.count) || 0) : 0,
+      videoHourlyUsed: videoRaw.hourly?.hourKey === bj.hourKey ? (Number(videoRaw.hourly.count) || 0) : 0,
+      commentDailyUsed: commentRaw.daily?.date === bj.date ? (Number(commentRaw.daily.count) || 0) : 0,
+      commentHourlyUsed: commentRaw.hourly?.hourKey === bj.hourKey ? (Number(commentRaw.hourly.count) || 0) : 0,
       videoHourlyLimit: Number(limits.videoHourlyLimit) || 3,
       videoDailyLimit: Number(limits.videoDailyLimit) || 25,
       commentHourlyLimit: Number(limits.commentHourlyLimit) || 5,
       commentDailyLimit: Number(limits.commentDailyLimit) || 40,
-      raw: { legacy, videoRaw, commentRaw },
+      raw: { videoRaw, commentRaw },
     };
   }
 

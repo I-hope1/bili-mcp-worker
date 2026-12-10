@@ -6,7 +6,6 @@ const STATE_KEYS = [
   'bili-dev-id',
   'bili-cursors.json',
   'bili-quota.json',
-  'bili-like-quota.json',
   'bili-video-like-quota.json',
   'bili-comment-like-quota.json',
   'bili-runtime-state.json',
@@ -126,16 +125,6 @@ function mergeQuotaValue(key, remoteText, localText) {
     return JSON.stringify(merged, null, 2);
   }
 
-  if (key === 'bili-like-quota.json') {
-    const merged = {
-      videoDaily: pickNewerBucket(remote.videoDaily, local.videoDaily, 'date'),
-      videoHourly: pickNewerBucket(remote.videoHourly, local.videoHourly, 'hourKey'),
-      commentDaily: pickNewerBucket(remote.commentDaily, local.commentDaily, 'date'),
-      commentHourly: pickNewerBucket(remote.commentHourly, local.commentHourly, 'hourKey'),
-    };
-    return JSON.stringify(merged, null, 2);
-  }
-
   if (key === 'bili-runtime-state.json') {
     const rBan = remote.banState || {};
     const lBan = local.banState || {};
@@ -152,7 +141,6 @@ function mergeQuotaValue(key, remoteText, localText) {
 
 const MERGE_ON_FLUSH_KEYS = new Set([
   'bili-quota.json',
-  'bili-like-quota.json',
   'bili-video-like-quota.json',
   'bili-comment-like-quota.json',
   'bili-runtime-state.json',
