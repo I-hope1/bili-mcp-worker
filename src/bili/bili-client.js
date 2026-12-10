@@ -125,11 +125,12 @@ export function isTimeInWindow(windowStr, dateObj = new Date()) {
   if (sh > 23 || sm > 59 || eh > 24 || (eh === 24 && em > 0) || em > 59) return false;
   const startMin = sh * 60 + sm;
   const endMin = eh * 60 + em;
-  const curMin = dateObj.getHours() * 60 + dateObj.getMinutes();
+  const bj = new Date(dateObj.getTime() + 8 * 3600_000);
+  const curMin = bj.getUTCHours() * 60 + bj.getUTCMinutes();
   if (startMin <= endMin) {
     return curMin >= startMin && curMin <= endMin;
   }
-  // 支持跨零点窗口（如 23:00-01:30）
+  // 支持跨零点窗口（如 07:00-01:00、23:00-01:30）
   return curMin >= startMin || curMin <= endMin;
 }
 
@@ -988,7 +989,7 @@ export function createBiliClient({
     const hourKey = `${date}T${String(hour).padStart(2, '0')}`;
     const hhmm = `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
     const isQuietHours = hour >= 1 && hour < 7;
-    return { date, hour, hourKey, hhmm, isQuietHours };
+    return { date, hour, minute, hourKey, hhmm, isQuietHours };
   }
 
   let likeChain = Promise.resolve();
@@ -2792,9 +2793,10 @@ export function createBiliClient({
       return { triggered: false, reason: 'daily_max_zero' };
     }
     const nowDate = new Date(now());
-    const todayStr = nowDate.toLocaleDateString('sv-SE');
+    const bj = getBeijingTimeInfo();
+    const todayStr = bj.date;
     if (!force && !isTimeInWindow(cfg.roamWindow, nowDate)) {
-      return { triggered: false, reason: 'outside_window' };
+      return { triggered: false, reason: 'outside_window', window: cfg.roamWindow, beijingTime: bj.hhmm };
     }
 
     const store = readJsonSafe(storage, roamFile(), { date: todayStr, count: 0, seenBvids: [] }) || {

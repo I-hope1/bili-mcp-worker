@@ -308,7 +308,10 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
       handler: async ({ keywords = ['AI', '科技'], dailyMax = 5, force = true } = {}) => {
         const qh = checkQuietHours();
         if (qh) return qh;
-        return bili.runSilentRoamPick({ enabled: true, roamEnabled: true, roamKeywords: keywords, roamDailyMax: dailyMax }, { force });
+        return bili.runSilentRoamPick(
+          { enabled: true, roamEnabled: true, roamWindow: '07:00-01:00', roamKeywords: keywords, roamDailyMax: dailyMax },
+          { force },
+        );
       },
     },
     {

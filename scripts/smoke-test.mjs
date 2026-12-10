@@ -904,4 +904,15 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(dmFiltered.items[1].text, '<名场面> 设计师出来挨打');
 }
 
+// 18. Beijing-time roam window check (UTC server must not trigger false outside_window)
+{
+  const { isTimeInWindow } = await import('../src/bili/bili-client.js');
+  // 2026-12-10T12:07:00Z = Beijing 20:07
+  assert.equal(isTimeInWindow('20:00-23:30', new Date('2026-12-10T12:07:00Z')), true);
+  // 2026-12-10T02:00:00Z = Beijing 10:00 (inside 07:00-01:00 daytime/evening window)
+  assert.equal(isTimeInWindow('07:00-01:00', new Date('2026-12-10T02:00:00Z')), true);
+  // 2026-12-09T19:30:00Z = Beijing 03:30 (outside 07:00-01:00 quiet hours)
+  assert.equal(isTimeInWindow('07:00-01:00', new Date('2026-12-09T19:30:00Z')), false);
+}
+
 console.log('✅ All smoke tests passed!');
