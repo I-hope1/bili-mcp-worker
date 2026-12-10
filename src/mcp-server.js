@@ -316,7 +316,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
     },
     {
       name: 'memory_save',
-      description: '向 Cloudflare D1 记忆库写入一条记录，供下次 Task 运行时检索。',
+      description: '向持久化记忆库写入一条记录，供下次 Task 运行时检索。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -333,12 +333,12 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
     },
     {
       name: 'memory_search',
-      description: '从 Cloudflare D1 记忆库检索历史记录，帮助 Gemini Task 模式在多次运行之间保持连续记忆。',
+      description: '从持久化记忆库检索历史记录，帮助 Gemini Task 模式在多次运行之间保持连续记忆。',
       inputSchema: {
         type: 'object',
         properties: {
-          keyword: { type: 'string', description: '搜索关键词（留空则返回最新记录）' },
-          category: { type: 'string', description: '按分类筛选，默认 all' },
+          keyword: { type: 'string', description: '搜索关键词（留空则返回全部最新记录；支持空格、斜杠或逗号分隔多词，优先全词匹配并自动回退按命中词数排序）' },
+          category: { type: 'string', description: '按分类筛选，默认 all（不确定分类时请保持 all）' },
           limit: { type: 'integer', description: '返回条数，默认 20' },
         },
       },
@@ -349,7 +349,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
     },
     {
       name: 'memory_delete',
-      description: '删除 Cloudflare D1 中指定 ID 的记忆记录。',
+      description: '删除持久化记忆库中指定 ID 的记忆记录。',
       inputSchema: {
         type: 'object',
         properties: {

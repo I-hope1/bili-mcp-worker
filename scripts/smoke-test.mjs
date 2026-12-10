@@ -915,4 +915,29 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(isTimeInWindow('07:00-01:00', new Date('2026-12-09T19:30:00Z')), false);
 }
 
+// 19. Multi-term memory search (space/slash/comma tokenization + AND-then-OR fallback)
+{
+  const { createInMemoryStores } = await import('../src/firestore-adapter.js');
+  const { db } = createInMemoryStores();
+  await db.saveMemory({
+    content: '2026-12-10 小龙娘巡站记录：看了 Basic Memory 长期记忆视频',
+    category: 'bili_video',
+    tags: 'AI Agent,长期记忆,视频观察',
+  });
+  await db.saveMemory({
+    content: '2026-12-10 巡站观察：伪生物游戏视频 Adopt Me Please',
+    category: 'bili_video',
+    tags: '游戏,伪生物',
+  });
+  // Slash-separated query across content + tags must match via AND tokenization
+  const slashHits = await db.searchMemories({ keyword: '巡站/视频观察', category: 'all' });
+  assert.equal(slashHits.length, 1);
+  assert.ok(slashHits[0].content.includes('Basic Memory'));
+
+  // Multi-word query where not all terms co-occur must gracefully fall back to OR ranked by hits
+  const orHits = await db.searchMemories({ keyword: '巡站 伪生物 不存在的词', category: 'all' });
+  assert.equal(orHits.length, 2);
+  assert.ok(orHits[0].content.includes('伪生物'), 'record matching 2/3 terms must rank ahead of 1/3');
+}
+
 console.log('✅ All smoke tests passed!');

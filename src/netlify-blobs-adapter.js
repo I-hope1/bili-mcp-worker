@@ -6,6 +6,8 @@
  * - `db`: Memory-store-compatible `{ saveMemory, searchMemories, deleteMemory }`
  */
 
+import { filterMemoryItems } from './memory-d1.js';
+
 const MEMORY_LEDGER_KEY = 'memories_ledger_v1.json';
 const MAX_STORED_MEMORIES = 1000;
 
@@ -100,14 +102,8 @@ export function createNetlifyBlobsStores({ kvStore, memStore }) {
     },
 
     async searchMemories({ keyword = '', category = 'all', limit = 20 } = {}) {
-      const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
-      const kw = String(keyword || '').trim().toLowerCase();
-      const cat = String(category || 'all').trim();
       const ledger = await readLedger();
-      return ledger.items
-        .filter((m) => (!cat || cat === 'all' || m.category === cat))
-        .filter((m) => (!kw || String(m.content || '').toLowerCase().includes(kw) || String(m.tags || '').toLowerCase().includes(kw)))
-        .slice(0, safeLimit);
+      return filterMemoryItems(ledger.items, { keyword, category, limit });
     },
 
     async deleteMemory(id) {

@@ -9,6 +9,8 @@
  * (or `GOOGLE_ACCESS_TOKEN` / `GOOGLE_CLOUD_PROJECT` overrides for local testing).
  */
 
+import { filterMemoryItems } from './memory-d1.js';
+
 const METADATA_BASE = 'http://metadata.google.internal/computeMetadata/v1';
 
 function encodeDocId(key) {
@@ -209,19 +211,15 @@ export function createFirestoreStores({
       for (const row of Array.isArray(rows) ? rows : []) {
         const f = row?.document?.fields;
         if (!f) continue;
-        const item = {
+        items.push({
           id: Number(f.id?.integerValue || 0),
           content: String(f.content?.stringValue || ''),
           category: String(f.category?.stringValue || 'general'),
           tags: String(f.tags?.stringValue || ''),
           created_at: String(f.created_at?.stringValue || ''),
-        };
-        if (cat && cat !== 'all' && item.category !== cat) continue;
-        if (kw && !item.content.toLowerCase().includes(kw) && !item.tags.toLowerCase().includes(kw)) continue;
-        items.push(item);
-        if (items.length >= safeLimit) break;
+        });
       }
-      return items;
+      return filterMemoryItems(items, { keyword, category, limit: safeLimit });
     },
 
     async deleteMemory(id) {
@@ -292,13 +290,7 @@ export function createInMemoryStores() {
       return item;
     },
     async searchMemories({ keyword = '', category = 'all', limit = 20 } = {}) {
-      const safeLimit = Math.max(1, Math.min(Number(limit) || 20, 100));
-      const kw = String(keyword || '').trim().toLowerCase();
-      const cat = String(category || 'all').trim();
-      return memories
-        .filter((m) => (cat === 'all' || !cat || m.category === cat))
-        .filter((m) => (!kw || m.content.toLowerCase().includes(kw) || m.tags.toLowerCase().includes(kw)))
-        .slice(0, safeLimit);
+      return filterMemoryItems(memories, { keyword, category, limit });
     },
     async deleteMemory(id) {
       const numId = Number(id);
