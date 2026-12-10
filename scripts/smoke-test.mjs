@@ -600,4 +600,115 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   }
 }
 
+// 14. Videoshot timestampsSec + multi-sheet MCP image attachments
+{
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({ code: 0, data: { isLogin: false } }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/view')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          bvid: 'BV18pCizLE2N',
+          aid: 12345,
+          cid: 67890,
+          title: '长视频多雪碧图测试',
+          duration: 620,
+          pic: 'https://i0.hdslb.com/bfs/archive/cover.jpg',
+          owner: { mid: 1, name: 'TestUP' },
+          stat: { view: 100, like: 10, coin: 2, favorite: 3, reply: 4, danmaku: 5 },
+          pages: [{ cid: 67890, part: 'P1', duration: 620 }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/player/videoshot')) {
+      // 2x2 grid (4 frames per sheet), 2 sheets, leading sentinel 0
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          img_x_len: 2,
+          img_y_len: 2,
+          image: [
+            '//bimp.hdslb.com/videoshot/sheet1.jpg',
+            '//bimp.hdslb.com/videoshot/sheet2.jpg',
+          ],
+          index: [0, 0, 5, 10, 15, 20, 25, 30],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('sheet1.jpg')) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0x01, 0x01]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      });
+    }
+    if (s.includes('sheet2.jpg')) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0x02, 0x02]), {
+        status: 200,
+        headers: { 'content-type': 'image/jpeg' },
+      });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, throttleGapMs: 0 });
+  const { createBiliMcpHandler } = await import('../src/mcp-server.js');
+  const mcp = createBiliMcpHandler({ bili, env: {} });
+
+  // Request 2 sheets at once via MCP
+  const res2 = await mcp(new Request('https://example.com/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 41,
+      method: 'tools/call',
+      params: {
+        name: 'bili_read_video',
+        arguments: { target: 'BV18pCizLE2N', visual: 'grid', gridSheetStart: 1, gridSheetCount: 2, includeAudio: false, maxComments: 0 },
+      },
+    }),
+  }));
+  const body2 = await res2.json();
+  assert.equal(body2.result.content.length, 3, 'should return 1 text block + 2 image blocks');
+  assert.equal(body2.result.content[0].type, 'text');
+  assert.equal(body2.result.content[1].type, 'image');
+  assert.equal(body2.result.content[2].type, 'image');
+  assert.notEqual(body2.result.content[1].data, body2.result.content[2].data);
+
+  const meta2 = JSON.parse(body2.result.content[0].text);
+  assert.equal(meta2.visual.base64, undefined, 'base64 must be stripped from JSON text');
+  assert.deepEqual(meta2.visual.gridInfo.returnedSheets, [1, 2]);
+  assert.equal(meta2.visual.gridInfo.totalFrames, 7);
+  assert.deepEqual(meta2.visual.images[0].timestampsSec, [0, 5, 10, 15]);
+  assert.deepEqual(meta2.visual.images[1].timestampsSec, [20, 25, 30]);
+  assert.equal(meta2.visual.images[0].range, '00:00-00:15');
+  assert.equal(meta2.visual.images[1].range, '00:20-00:30');
+  assert.equal(meta2.visual.images[0].base64, undefined);
+
+  // Request only sheet 2
+  const resSheet2 = await mcp(new Request('https://example.com/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 42,
+      method: 'tools/call',
+      params: {
+        name: 'bili_read_video',
+        arguments: { target: 'BV18pCizLE2N', visual: 'grid', gridSheetStart: 2, gridSheetCount: 1, includeAudio: false, maxComments: 0 },
+      },
+    }),
+  }));
+  const bodySheet2 = await resSheet2.json();
+  assert.equal(bodySheet2.result.content.length, 2);
+  const metaSheet2 = JSON.parse(bodySheet2.result.content[0].text);
+  assert.deepEqual(metaSheet2.visual.gridInfo.returnedSheets, [2]);
+  assert.deepEqual(metaSheet2.visual.images[0].timestampsSec, [20, 25, 30]);
+}
+
 console.log('✅ All smoke tests passed!');

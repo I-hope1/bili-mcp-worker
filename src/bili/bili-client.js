@@ -1215,7 +1215,35 @@ export function createBiliClient({
     return { buffer: Buffer.concat(chunks), contentType };
   }
 
-  async function buildVideoVisual({ bvid = '', cid = '', coverUrl, cred, referer, mode = 'cover' }) {
+  function formatSecLabel(sec) {
+    const n = Math.max(0, Math.floor(Number(sec) || 0));
+    const h = Math.floor(n / 3600);
+    const m = Math.floor((n % 3600) / 60);
+    const s = n % 60;
+    const mm = String(m).padStart(2, '0');
+    const ss = String(s).padStart(2, '0');
+    return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+  }
+
+  function normalizeVideoshotIndex(rawIndex) {
+    if (!Array.isArray(rawIndex) || rawIndex.length === 0) return [];
+    const nums = rawIndex.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v >= 0);
+    if (nums.length >= 2 && nums[0] === 0 && nums[1] === 0) {
+      return nums.slice(1);
+    }
+    return nums;
+  }
+
+  async function buildVideoVisual({
+    bvid = '',
+    cid = '',
+    coverUrl,
+    cred,
+    referer,
+    mode = 'cover',
+    gridSheetStart = 1,
+    gridSheetCount = 1,
+  }) {
     const normCoverUrl = coverUrl ? (String(coverUrl).startsWith('//') ? `https:${coverUrl}` : String(coverUrl).replace(/^http:\/\//i, 'https://')) : '';
     if (mode === 'grid' && bvid) {
       try {
@@ -1232,27 +1260,73 @@ export function createBiliClient({
           .map((u) => String(u || '').trim())
           .filter(Boolean)
           .map((u) => (u.startsWith('//') ? `https:${u}` : u.replace(/^http:\/\//i, 'https://')));
-        const firstSheet = gridUrls[0] || '';
-        if (firstSheet) {
-          const { buffer: gridBuf, contentType } = await fetchSafeBiliBytes(firstSheet, {
-            referer,
-            maxBytes: 3 * 1024 * 1024,
+        if (gridUrls.length > 0) {
+          const cols = Math.max(1, Number(j.data.img_x_len || 10));
+          const rows = Math.max(1, Number(j.data.img_y_len || 10));
+          const cellsPerSheet = cols * rows;
+          const allTimestamps = normalizeVideoshotIndex(j?.data?.index);
+          const sheetsSummary = gridUrls.map((_, idx) => {
+            const slice = allTimestamps.slice(idx * cellsPerSheet, (idx + 1) * cellsPerSheet);
+            const startSec = slice.length > 0 ? slice[0] : null;
+            const endSec = slice.length > 0 ? slice[slice.length - 1] : null;
+            return {
+              sheet: idx + 1,
+              ...(slice.length > 0 ? { frames: slice.length, startSec, endSec, range: `${formatSecLabel(startSec)}-${formatSecLabel(endSec)}` } : {}),
+            };
           });
-          if (gridBuf.length > 0) {
-            const mime = contentType.includes('png') ? 'image/png' : contentType.includes('webp') ? 'image/webp' : 'image/jpeg';
+          const startIdx = Math.max(0, Math.min(gridUrls.length - 1, Math.trunc(Number(gridSheetStart) || 1) - 1));
+          const wantCount = Math.max(1, Math.min(3, Math.trunc(Number(gridSheetCount) || 1)));
+          const endIdx = Math.min(gridUrls.length, startIdx + wantCount);
+
+          const images = [];
+          for (let idx = startIdx; idx < endIdx; idx += 1) {
+            const sheetUrl = gridUrls[idx];
+            const { buffer: gridBuf, contentType } = await fetchSafeBiliBytes(sheetUrl, {
+              referer,
+              maxBytes: 3 * 1024 * 1024,
+            });
+            if (gridBuf.length > 0) {
+              const mime = contentType.includes('png') ? 'image/png' : contentType.includes('webp') ? 'image/webp' : 'image/jpeg';
+              const tsSlice = allTimestamps.slice(idx * cellsPerSheet, (idx + 1) * cellsPerSheet);
+              const startSec = tsSlice.length > 0 ? tsSlice[0] : null;
+              const endSec = tsSlice.length > 0 ? tsSlice[tsSlice.length - 1] : null;
+              images.push({
+                sheet: idx + 1,
+                mimeType: mime,
+                bytes: gridBuf.length,
+                base64: gridBuf.toString('base64'),
+                ...(tsSlice.length > 0
+                  ? {
+                      frames: tsSlice.length,
+                      startSec,
+                      endSec,
+                      range: `${formatSecLabel(startSec)}-${formatSecLabel(endSec)}`,
+                      timestampsSec: tsSlice,
+                    }
+                  : {}),
+              });
+            }
+          }
+
+          if (images.length > 0) {
+            const totalBytes = images.reduce((acc, item) => acc + item.bytes, 0);
             return {
               mode: 'grid',
-              mimeType: mime,
-              bytes: gridBuf.length,
-              base64: gridBuf.toString('base64'),
+              mimeType: images[0].mimeType,
+              bytes: totalBytes,
+              base64: images[0].base64,
+              images,
               gridUrls,
               ...(normCoverUrl ? { coverUrl: normCoverUrl } : {}),
               gridInfo: {
-                cols: Number(j.data.img_x_len || 10),
-                rows: Number(j.data.img_y_len || 10),
+                cols,
+                rows,
                 totalSheets: gridUrls.length,
+                returnedSheets: images.map((item) => item.sheet),
+                ...(allTimestamps.length > 0 ? { totalFrames: allTimestamps.length } : {}),
+                sheets: sheetsSummary,
               },
-              note: '视频关键帧拼图（进度条预览雪碧图，按时间从左到右、从上到下排列；可直接下载 gridUrls 查看全部帧）',
+              note: `视频关键帧雪碧图（每张 ${cols}×${rows}，按时间从左到右、从上到下排列；第 r 行第 c 格（从 1 开始）对应对应分片 timestampsSec[(r-1)*${cols}+(c-1)] 秒；共 ${gridUrls.length} 张，可用 gridSheetStart / gridSheetCount 查看其他或更多分片）`,
             };
           }
         }
@@ -1315,6 +1389,8 @@ export function createBiliClient({
     includeComments = true,
     includeAudio = true,
     visual = 'none',
+    gridSheetStart = 1,
+    gridSheetCount = 1,
     maxSubtitleLines = 120,
     maxComments = 10,
   } = {}) {
@@ -1471,6 +1547,8 @@ export function createBiliClient({
         wbiImg,
         referer,
         mode: 'grid',
+        gridSheetStart,
+        gridSheetCount,
       });
     } else if (normVisual === 'cover') {
       summary.visual = await buildVideoVisual({

@@ -78,14 +78,16 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         properties: {
           target: { type: 'string', description: '视频 BV 号、av 号或完整 bilibili / b23.tv 链接' },
           visual: { type: 'string', enum: ['auto', 'grid', 'cover', 'none'], description: '画面模式：默认 auto（同时返回字幕与视频关键帧拼图，若无关键帧则自动回退封面）、grid（关键帧拼图）、cover（仅封面）、none（不看图）' },
+          gridSheetStart: { type: 'integer', description: '雪碧图起始分片号（从 1 开始，默认 1；长视频有多张雪碧图时可翻页查看后续分片）' },
+          gridSheetCount: { type: 'integer', description: '本次返回几张雪碧图（1–3，默认 1；想一次看 2 张可传 2）' },
           includeAudio: { type: 'boolean', description: '是否返回 B 站 DASH 纯音频流链接与所需请求头，默认 true' },
           maxSubtitleLines: { type: 'integer', description: '最多返回字幕行数，默认 80' },
           maxComments: { type: 'integer', description: '最多返回热门评论条数，默认 10' },
         },
         required: ['target'],
       },
-      handler: async ({ target, visual = 'auto', includeAudio = true, maxSubtitleLines = 80, maxComments = 10 }) =>
-        bili.readVideo(target, { visual, includeAudio, maxSubtitleLines, maxComments }),
+      handler: async ({ target, visual = 'auto', gridSheetStart = 1, gridSheetCount = 1, includeAudio = true, maxSubtitleLines = 80, maxComments = 10 }) =>
+        bili.readVideo(target, { visual, gridSheetStart, gridSheetCount, includeAudio, maxSubtitleLines, maxComments }),
     },
     {
       name: 'bili_search_videos',
@@ -358,14 +360,53 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
             };
           }
         }
+        const stripVisualImages = (visualObj) => {
+          if (!visualObj || typeof visualObj !== 'object') return { sanitizedVisual: visualObj, attachments: [] };
+          if (Array.isArray(visualObj.images) && visualObj.images.length > 0) {
+            const attachments = [];
+            const cleanImages = [];
+            for (const item of visualObj.images) {
+              if (item?.base64 && item?.mimeType) {
+                attachments.push({ type: 'image', data: item.base64, mimeType: item.mimeType });
+                const { base64: _b, ...rest } = item;
+                cleanImages.push(rest);
+              }
+            }
+            const { base64: _topB, mimeType: _topM, ...visualRest } = visualObj;
+            return {
+              sanitizedVisual: { ...visualRest, images: cleanImages },
+              attachments,
+            };
+          }
+          if (visualObj.base64 && visualObj.mimeType) {
+            const { base64, mimeType, ...visualMeta } = visualObj;
+            return {
+              sanitizedVisual: visualMeta,
+              attachments: [{ type: 'image', data: base64, mimeType }],
+            };
+          }
+          return { sanitizedVisual: visualObj, attachments: [] };
+        };
+
         const content = [];
-        if (out?.visual?.base64 && out?.visual?.mimeType) {
-          const { base64, mimeType, ...visualMeta } = out.visual;
-          const sanitized = { ...out, visual: visualMeta };
-          content.push({ type: 'text', text: JSON.stringify(sanitized, null, 2) });
-          content.push({ type: 'image', data: base64, mimeType });
-        } else {
-          content.push({ type: 'text', text: JSON.stringify(out, null, 2) });
+        let sanitizedOut = out;
+        let imageAttachments = [];
+        if (out?.visual) {
+          const { sanitizedVisual, attachments } = stripVisualImages(out.visual);
+          if (attachments.length > 0) {
+            sanitizedOut = { ...out, visual: sanitizedVisual };
+            imageAttachments = attachments;
+          }
+        } else if (out?.video?.visual) {
+          const { sanitizedVisual, attachments } = stripVisualImages(out.video.visual);
+          if (attachments.length > 0) {
+            sanitizedOut = { ...out, video: { ...out.video, visual: sanitizedVisual } };
+            imageAttachments = attachments;
+          }
+        }
+        content.push({ type: 'text', text: JSON.stringify(sanitizedOut, null, 2) });
+        for (const att of imageAttachments) {
+          content.push(att);
         }
         return {
           jsonrpc: '2.0',
