@@ -1710,7 +1710,28 @@ export function createBiliClient({
     throw new Error(`拉取 B 站音频流失败（HTTP ${lastStatus}）`);
   }
 
-  async function searchVideos(keyword, { page = 1, limit = 10 } = {}) {
+  const VIDEO_SEARCH_ORDERS = new Set(['totalrank', 'click', 'pubdate', 'dm', 'stow']);
+  const USER_SEARCH_ORDERS = new Set(['default', 'fans', 'level']);
+  const USER_VIDEO_ORDERS = new Set(['pubdate', 'click', 'stow']);
+
+  function normalizeImageUrl(raw) {
+    const u = String(raw || '').trim();
+    if (!u) return '';
+    if (u.startsWith('//')) return `https:${u}`;
+    return u.replace(/^http:\/\//i, 'https://');
+  }
+
+  function parseUserMid(target) {
+    const raw = String(target || '').trim();
+    const spaceMatch = raw.match(/space\.bilibili\.com\/(\d{1,20})/i);
+    const mid = spaceMatch ? spaceMatch[1] : raw.replace(/^uid\s*[:：]?\s*/i, '').trim();
+    if (!SAFE_MID_RE.test(mid)) {
+      throw new Error('无效的用户 UID 或空间链接（示例：123456 或 https://space.bilibili.com/123456）');
+    }
+    return mid;
+  }
+
+  async function searchVideos(keyword, { page = 1, limit = 10, order = 'totalrank' } = {}) {
     const kw = String(keyword || '').trim();
     if (!kw) throw new Error('搜索关键词不能为空');
     const cred = loadStoredCred();
@@ -1720,7 +1741,18 @@ export function createBiliClient({
     }
     const pn = Math.max(1, Math.round(Number(page) || 1));
     const ps = Math.min(25, Math.max(1, Math.round(Number(limit) || 10)));
-    const q = signWbi({ search_type: 'video', keyword: kw.slice(0, 80), page: pn, page_size: ps }, nav.data.wbi_img, now());
+    const normOrder = VIDEO_SEARCH_ORDERS.has(String(order || '').trim()) ? String(order).trim() : 'totalrank';
+    const q = signWbi(
+      {
+        search_type: 'video',
+        keyword: kw.slice(0, 80),
+        page: pn,
+        page_size: ps,
+        order: normOrder,
+      },
+      nav.data.wbi_img,
+      now(),
+    );
     const res = await apiGetJson(`${API_ORIGIN}/x/web-interface/wbi/search/type?${q}`, {
       cred,
       referer: 'https://search.bilibili.com/',
@@ -1733,6 +1765,7 @@ export function createBiliClient({
       ok: true,
       keyword: kw,
       page: pn,
+      order: normOrder,
       items: list.slice(0, ps).map((row) => ({
         bvid: String(row.bvid ?? ''),
         aid: String(row.aid ?? ''),
@@ -1742,6 +1775,130 @@ export function createBiliClient({
         play: Number(row.play ?? 0),
         danmaku: Number(row.video_review ?? row.danmaku ?? 0),
         duration: String(row.duration ?? ''),
+        description: String(row.description ?? '').slice(0, 200),
+        url: row.bvid ? `https://www.bilibili.com/video/${row.bvid}` : '',
+      })),
+    };
+  }
+
+  async function searchUsers(keyword, { page = 1, limit = 8, order = 'default' } = {}) {
+    const kw = String(keyword || '').trim();
+    if (!kw) throw new Error('搜索关键词不能为空');
+    const cred = loadStoredCred();
+    const nav = await getNav({ cred });
+    if (!nav?.data?.wbi_img) {
+      throw new Error(`无法获取 B 站 WBI 签名密钥：${nav?.message || '请先在控制台扫码登录 B 站账号'}`);
+    }
+    const pn = Math.max(1, Math.round(Number(page) || 1));
+    const ps = Math.min(25, Math.max(1, Math.round(Number(limit) || 8)));
+    const normOrder = USER_SEARCH_ORDERS.has(String(order || '').trim()) ? String(order).trim() : 'default';
+    const wbiParams = {
+      search_type: 'bili_user',
+      keyword: kw.slice(0, 80),
+      page: pn,
+      page_size: ps,
+      order_sort: 0,
+      user_type: 0,
+      ...(normOrder !== 'default' ? { order: normOrder } : {}),
+    };
+    const q = signWbi(wbiParams, nav.data.wbi_img, now());
+    const res = await apiGetJson(`${API_ORIGIN}/x/web-interface/wbi/search/type?${q}`, {
+      cred,
+      referer: 'https://search.bilibili.com/',
+    });
+    if (res?.code !== 0) {
+      throw new Error(`搜索用户失败：${res?.message || `code=${res?.code}`}`);
+    }
+    const list = Array.isArray(res?.data?.result) ? res.data.result : [];
+    return {
+      ok: true,
+      keyword: kw,
+      page: pn,
+      order: normOrder,
+      items: list.slice(0, ps).map((row) => {
+        const mid = String(row.mid ?? '');
+        const officialDesc = String(row.official_verify?.desc || '').trim();
+        const recentVideos = Array.isArray(row.res)
+          ? row.res.slice(0, 3).map((v) => ({
+              bvid: String(v.bvid ?? ''),
+              title: String(v.title ?? '').replace(/<[^>]+>/g, '').trim(),
+              play: String(v.play ?? ''),
+              duration: String(v.duration ?? ''),
+            }))
+          : [];
+        return {
+          mid,
+          name: String(row.uname ?? '').replace(/<[^>]+>/g, '').trim(),
+          sign: String(row.usign ?? '').trim(),
+          level: Number(row.level ?? 0),
+          fans: Number(row.fans ?? 0),
+          videos: Number(row.videos ?? 0),
+          face: normalizeImageUrl(row.upic),
+          spaceUrl: mid ? `https://space.bilibili.com/${mid}` : '',
+          ...(officialDesc ? { official: officialDesc } : {}),
+          ...(recentVideos.length > 0 ? { recentVideos } : {}),
+        };
+      }),
+    };
+  }
+
+  async function getUserVideos(target, { page = 1, limit = 10, order = 'pubdate', keyword = '' } = {}) {
+    const mid = parseUserMid(target);
+    const cred = loadStoredCred();
+    const nav = await getNav({ cred });
+    if (!nav?.data?.wbi_img) {
+      throw new Error(`无法获取 B 站 WBI 签名密钥：${nav?.message || '请先在控制台扫码登录 B 站账号'}`);
+    }
+    const pn = Math.max(1, Math.round(Number(page) || 1));
+    const ps = Math.min(30, Math.max(1, Math.round(Number(limit) || 10)));
+    const normOrder = USER_VIDEO_ORDERS.has(String(order || '').trim()) ? String(order).trim() : 'pubdate';
+    const kw = String(keyword || '').trim().slice(0, 80);
+    const q = signWbi(
+      {
+        mid,
+        ps,
+        pn,
+        tid: 0,
+        order: normOrder,
+        keyword: kw,
+        platform: 'web',
+        web_location: '1550101',
+        order_avoided: 'true',
+        dm_img_list: '[]',
+        dm_img_str: 'V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ',
+        dm_cover_img_str: 'QU5HTEUgKEdvb2dsZSwgVnVsa2FuIDEuMy4wIChTd2lmdFNoYWRlciBEZXZpY2UgKFN1Ynplcm8pICgweDAwMDBDMERFKSksIFN3aWZ0U2hhZGVyIGRyaXZlcilHb29nbGUgSW5jLiAoR29vZ2xlKQ',
+      },
+      nav.data.wbi_img,
+      now(),
+    );
+    const res = await apiGetJson(`${API_ORIGIN}/x/space/wbi/arc/search?${q}`, {
+      cred,
+      referer: `https://space.bilibili.com/${mid}/video`,
+    });
+    if (res?.code !== 0) {
+      throw new Error(`获取 UP 主投稿列表失败：${res?.message || `code=${res?.code}`}`);
+    }
+    const vlist = Array.isArray(res?.data?.list?.vlist) ? res.data.list.vlist : [];
+    const total = Number(res?.data?.page?.count ?? vlist.length);
+    return {
+      ok: true,
+      mid,
+      page: pn,
+      limit: ps,
+      order: normOrder,
+      ...(kw ? { keyword: kw } : {}),
+      total,
+      spaceUrl: `https://space.bilibili.com/${mid}/video`,
+      items: vlist.slice(0, ps).map((row) => ({
+        bvid: String(row.bvid ?? ''),
+        aid: String(row.aid ?? ''),
+        title: String(row.title ?? '').trim(),
+        author: String(row.author ?? ''),
+        play: Number(row.play ?? 0),
+        danmaku: Number(row.video_review ?? 0),
+        comment: Number(row.comment ?? 0),
+        duration: String(row.length ?? ''),
+        createdAt: row.created ? new Date(Number(row.created) * 1000).toISOString() : '',
         description: String(row.description ?? '').slice(0, 200),
         url: row.bvid ? `https://www.bilibili.com/video/${row.bvid}` : '',
       })),
@@ -2565,12 +2722,7 @@ export function createBiliClient({
   }
 
   async function getUserProfile(target) {
-    const raw = String(target || '').trim();
-    const spaceMatch = raw.match(/space\.bilibili\.com\/(\d{1,20})/i);
-    const mid = spaceMatch ? spaceMatch[1] : raw.replace(/^uid\s*[:：]?\s*/i, '').trim();
-    if (!SAFE_MID_RE.test(mid)) {
-      throw new Error('无效的用户 UID 或空间链接（示例：123456 或 https://space.bilibili.com/123456）');
-    }
+    const mid = parseUserMid(target);
     const cred = loadStoredCred();
     const res = await apiGetJson(`${API_ORIGIN}/x/web-interface/card?mid=${encodeURIComponent(mid)}&photo=false`, {
       cred,
@@ -2610,10 +2762,12 @@ export function createBiliClient({
     logout,
     getStatus,
     getUserProfile,
+    getUserVideos,
     checkRelation,
     readVideo,
     fetchAudioStream,
     searchVideos,
+    searchUsers,
     getInbox,
     getDmHistory,
     uploadImage,

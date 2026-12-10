@@ -98,12 +98,28 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           keyword: { type: 'string', description: '搜索关键词' },
           page: { type: 'integer', description: '页码，默认 1' },
           limit: { type: 'integer', description: '返回条数，默认 8' },
-          order: { type: 'string', enum: ['totalrank', 'click', 'pubdate', 'dm', 'stow'], description: '排序方式' },
+          order: { type: 'string', enum: ['totalrank', 'click', 'pubdate', 'dm', 'stow'], description: '排序方式：totalrank 综合 / click 最多播放 / pubdate 最新发布 / dm 最多弹幕 / stow 最多收藏' },
         },
         required: ['keyword'],
       },
       handler: async ({ keyword, page = 1, limit = 8, order = 'totalrank' }) =>
         bili.searchVideos(keyword, { page, limit, order }),
+    },
+    {
+      name: 'bili_search_users',
+      description: '按关键词搜索 B 站 UP 主 / 用户（只读），返回 UID、昵称、简介、粉丝数、投稿数与近期代表视频。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          keyword: { type: 'string', description: 'UP 主昵称或搜索关键词' },
+          page: { type: 'integer', description: '页码，默认 1' },
+          limit: { type: 'integer', description: '返回条数，默认 8（上限 25）' },
+          order: { type: 'string', enum: ['default', 'fans', 'level'], description: '排序方式：default 默认 / fans 按粉丝数 / level 按等级' },
+        },
+        required: ['keyword'],
+      },
+      handler: async ({ keyword, page = 1, limit = 8, order = 'default' }) =>
+        bili.searchUsers(keyword, { page, limit, order }),
     },
     {
       name: 'bili_get_user',
@@ -116,6 +132,23 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         required: ['target'],
       },
       handler: async ({ target }) => bili.getUserProfile(target),
+    },
+    {
+      name: 'bili_get_user_videos',
+      description: '获取指定 B 站 UP 主的投稿视频列表（只读），支持按发布时间/播放量/收藏排序以及空间内关键词筛选。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: 'UP 主 UID 或 space.bilibili.com 主页链接' },
+          page: { type: 'integer', description: '页码，默认 1' },
+          limit: { type: 'integer', description: '返回条数，默认 10（上限 30）' },
+          order: { type: 'string', enum: ['pubdate', 'click', 'stow'], description: '排序方式：pubdate 最新发布 / click 最多播放 / stow 最多收藏' },
+          keyword: { type: 'string', description: '可选：在该 UP 主投稿中按关键词筛选' },
+        },
+        required: ['target'],
+      },
+      handler: async ({ target, page = 1, limit = 10, order = 'pubdate', keyword = '' }) =>
+        bili.getUserVideos(target, { page, limit, order, keyword }),
     },
     {
       name: 'bili_get_inbox',

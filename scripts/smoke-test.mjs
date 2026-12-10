@@ -764,4 +764,86 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(afterStale.daily.count, 1);
 }
 
+// 16. Video search order forwarding + user search + user uploaded videos
+{
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const seenUrls = [];
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    seenUrls.push(s);
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          isLogin: true,
+          wbi_img: {
+            img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+            sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+          },
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/wbi/search/type') && s.includes('search_type=video')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          result: [{ bvid: 'BV11R3G6VEtu', aid: 111, title: '<em class="keyword">猫</em>视频', author: 'TestUP', mid: 99, play: 500, video_review: 12, duration: '03:10', description: 'desc' }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/wbi/search/type') && s.includes('search_type=bili_user')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          result: [{
+            mid: 12345,
+            uname: '<em class="keyword">柠檬派</em>奇幻漂流',
+            usign: '简介测试',
+            level: 6,
+            fans: 100000,
+            videos: 88,
+            upic: '//i0.hdslb.com/bfs/face/test.jpg',
+            official_verify: { type: 0, desc: '知名UP主' },
+            res: [{ bvid: 'BV11R3G6VEtu', title: '代表作', play: '10万', duration: '04:36' }],
+          }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/space/wbi/arc/search')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          page: { pn: 1, ps: 10, count: 42 },
+          list: {
+            vlist: [{ bvid: 'BV11R3G6VEtu', aid: 111, title: '投稿视频1', author: '柠檬派', play: 2345, video_review: 30, comment: 15, length: '04:36', created: 1700000000, description: '投稿简介' }],
+          },
+        },
+      }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, throttleGapMs: 0 });
+  const vRes = await bili.searchVideos('猫', { page: 2, limit: 5, order: 'pubdate' });
+  assert.equal(vRes.order, 'pubdate');
+  assert.equal(vRes.items[0].title, '猫视频');
+  assert.ok(seenUrls.some((u) => u.includes('search_type=video') && u.includes('order=pubdate')), 'order must be forwarded to WBI video search');
+
+  const uRes = await bili.searchUsers('柠檬派', { order: 'fans' });
+  assert.equal(uRes.order, 'fans');
+  assert.equal(uRes.items[0].mid, '12345');
+  assert.equal(uRes.items[0].name, '柠檬派奇幻漂流');
+  assert.equal(uRes.items[0].face, 'https://i0.hdslb.com/bfs/face/test.jpg');
+  assert.equal(uRes.items[0].recentVideos.length, 1);
+  assert.ok(seenUrls.some((u) => u.includes('search_type=bili_user') && u.includes('order=fans')));
+
+  const uvRes = await bili.getUserVideos('https://space.bilibili.com/12345/video', { order: 'click', keyword: '厕所', limit: 5 });
+  assert.equal(uvRes.mid, '12345');
+  assert.equal(uvRes.order, 'click');
+  assert.equal(uvRes.total, 42);
+  assert.equal(uvRes.items[0].bvid, 'BV11R3G6VEtu');
+  assert.ok(seenUrls.some((u) => u.includes('/x/space/wbi/arc/search') && u.includes('mid=12345') && u.includes('order=click')));
+}
+
 console.log('✅ All smoke tests passed!');
