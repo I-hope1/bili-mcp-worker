@@ -72,7 +72,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
     },
     {
       name: 'bili_read_video',
-      description: '读取 B 站视频的标题、UP主、统计、简介、官方/AI 字幕与热门评论（只读）。支持 BV 号、av 号或 bilibili.com / b23.tv 链接。',
+      description: '读取 B 站视频的标题、UP主、统计、简介、官方/AI 字幕、热门评论与精选弹幕摘要（只读）。支持 BV 号、av 号或 bilibili.com / b23.tv 链接。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -83,11 +83,31 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           includeAudio: { type: 'boolean', description: '是否返回 B 站 DASH 纯音频流链接与所需请求头，默认 true' },
           maxSubtitleLines: { type: 'integer', description: '最多返回字幕行数，默认 80' },
           maxComments: { type: 'integer', description: '最多返回热门评论条数，默认 10' },
+          maxDanmaku: { type: 'integer', description: '精选弹幕抽样条数，默认 30（传 0 关闭，上限 80；同时返回高能时段与高频刷屏梗）' },
         },
         required: ['target'],
       },
-      handler: async ({ target, visual = 'auto', gridSheetStart = 1, gridSheetCount = 1, includeAudio = true, maxSubtitleLines = 80, maxComments = 10 }) =>
-        bili.readVideo(target, { visual, gridSheetStart, gridSheetCount, includeAudio, maxSubtitleLines, maxComments }),
+      handler: async ({ target, visual = 'auto', gridSheetStart = 1, gridSheetCount = 1, includeAudio = true, maxSubtitleLines = 80, maxComments = 10, maxDanmaku = 30 }) =>
+        bili.readVideo(target, { visual, gridSheetStart, gridSheetCount, includeAudio, maxSubtitleLines, maxComments, maxDanmaku }),
+    },
+    {
+      name: 'bili_get_danmaku',
+      description: '读取指定 B 站视频的弹幕列表，自动聚合高频刷屏梗与高能密集时段，支持按时间区间、关键词筛选与均匀/顺序抽样（只读）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          target: { type: 'string', description: '视频 BV 号、av 号或完整 bilibili / b23.tv 链接' },
+          page: { type: 'integer', description: '分 P 页码（从 1 开始，默认 1）' },
+          startSec: { type: 'number', description: '可选：起始时间（秒，含）' },
+          endSec: { type: 'number', description: '可选：结束时间（秒，含）' },
+          keyword: { type: 'string', description: '可选：按弹幕内容关键词筛选（不区分大小写）' },
+          limit: { type: 'integer', description: '返回弹幕条数上限，默认 60（上限 200）' },
+          sampling: { type: 'string', enum: ['even', 'chronological'], description: '超出 limit 时的取样方式：even 按时间轴均匀抽样（默认）/ chronological 按时间顺序取前 N 条' },
+        },
+        required: ['target'],
+      },
+      handler: async ({ target, page = 1, startSec = null, endSec = null, keyword = '', limit = 60, sampling = 'even' }) =>
+        bili.getDanmaku(target, { page, startSec, endSec, keyword, limit, sampling }),
     },
     {
       name: 'bili_search_videos',

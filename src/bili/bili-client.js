@@ -1389,16 +1389,260 @@ export function createBiliClient({
     return text;
   }
 
+  // ── 弹幕拉取与摘要分析（XML /x/v1/dm/list.so，兼容三端无第三方依赖） ──────────
+  function decodeXmlEntities(str) {
+    return String(str || '')
+      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&#(\d+);/g, (_, dec) => {
+        const cp = parseInt(dec, 10);
+        return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+      })
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, '&');
+  }
+
+  async function decompressBytesToUtf8(bytes, format) {
+    if (typeof DecompressionStream !== 'function') {
+      throw new Error('DecompressionStream unavailable');
+    }
+    const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream(format));
+    return await new Response(stream).text();
+  }
+
+  async function decodeDanmakuXmlResponse(res) {
+    const rawBytes = new Uint8Array(await res.arrayBuffer());
+    if (rawBytes.length === 0) return '';
+    const plain = new TextDecoder('utf-8').decode(rawBytes);
+    if (plain.includes('<d p=') || plain.includes('<i>')) {
+      return plain;
+    }
+    for (const fmt of ['deflate-raw', 'deflate', 'gzip']) {
+      try {
+        const inflated = await decompressBytesToUtf8(rawBytes, fmt);
+        if (inflated.includes('<d p=') || inflated.includes('<i>')) {
+          return inflated;
+        }
+      } catch {}
+    }
+    return plain;
+  }
+
+  function parseDanmakuXml(xml) {
+    if (!xml || typeof xml !== 'string') return [];
+    const items = [];
+    const re = /<d\s+p="([^"]+)">([\s\S]*?)<\/d>/g;
+    let m;
+    while ((m = re.exec(xml)) !== null) {
+      const attrs = m[1].split(',');
+      const timeSec = Math.max(0, Math.round((Number(attrs[0]) || 0) * 10) / 10);
+      const mode = Number(attrs[1]) || 1;
+      const text = decodeXmlEntities(m[2]).replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      items.push({
+        timeSec,
+        time: formatSecLabel(timeSec),
+        mode,
+        text: text.slice(0, 120),
+      });
+    }
+    items.sort((a, b) => a.timeSec - b.timeSec);
+    return items;
+  }
+
+  function summarizeDanmakuList(items, { sampleLimit = 30, sampling = 'even', topPhrasesLimit = 8, peaksLimit = 3 } = {}) {
+    const list = Array.isArray(items) ? items : [];
+    // 1. High-frequency repeated phrases (memes / 刷屏梗)
+    const freqMap = new Map();
+    for (const it of list) {
+      const norm = it.text
+        .toLowerCase()
+        .replace(/[\s!！?？。，,.~～、()（）《》【】「」]+/g, ' ')
+        .trim();
+      if (norm.length < 2) continue;
+      const entry = freqMap.get(norm);
+      if (entry) {
+        entry.count += 1;
+      } else {
+        freqMap.set(norm, { text: it.text, count: 1 });
+      }
+    }
+    const hotPhrases = [...freqMap.values()]
+      .filter((x) => x.count >= 3)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, topPhrasesLimit);
+
+    // 2. High-energy dense 15-second peak windows
+    const bucketSec = 15;
+    const buckets = new Map();
+    for (const it of list) {
+      const bIdx = Math.floor(it.timeSec / bucketSec);
+      let b = buckets.get(bIdx);
+      if (!b) {
+        b = { bIdx, count: 0, samples: [] };
+        buckets.set(bIdx, b);
+      }
+      b.count += 1;
+      if (b.samples.length < 4 && !b.samples.includes(it.text)) {
+        b.samples.push(it.text);
+      }
+    }
+    const peakMoments = [...buckets.values()]
+      .filter((b) => b.count >= 4)
+      .sort((a, b) => b.count - a.count)
+      .slice(0, peaksLimit)
+      .map((b) => {
+        const startSec = b.bIdx * bucketSec;
+        const endSec = startSec + bucketSec;
+        return {
+          range: `${formatSecLabel(startSec)}-${formatSecLabel(endSec)}`,
+          startSec,
+          endSec,
+          count: b.count,
+          samples: b.samples,
+        };
+      });
+
+    // 3. Timeline sampling (even coverage or chronological)
+    const cap = Math.max(0, Math.min(200, Math.trunc(Number(sampleLimit) || 0)));
+    let picked = [];
+    if (cap > 0 && list.length > 0) {
+      if (sampling === 'chronological' || list.length <= cap) {
+        picked = list.slice(0, cap);
+      } else {
+        const seenInBucket = new Set();
+        const step = list.length / cap;
+        for (let i = 0; i < cap; i += 1) {
+          const baseIdx = Math.min(list.length - 1, Math.floor(i * step));
+          let chosen = list[baseIdx];
+          // Try a couple neighbors if exact same text was just picked
+          for (let offset = 0; offset <= 3 && baseIdx + offset < list.length; offset += 1) {
+            const cand = list[baseIdx + offset];
+            const key = `${Math.floor(cand.timeSec / 10)}:${cand.text}`;
+            if (!seenInBucket.has(key)) {
+              chosen = cand;
+              seenInBucket.add(key);
+              break;
+            }
+          }
+          picked.push(chosen);
+        }
+      }
+    }
+
+    return {
+      totalFetched: list.length,
+      ...(hotPhrases.length > 0 ? { hotPhrases } : {}),
+      ...(peakMoments.length > 0 ? { peakMoments } : {}),
+      samples: picked.map((x) => ({ time: x.time, timeSec: x.timeSec, text: x.text })),
+    };
+  }
+
+  async function fetchRawDanmakuByCid(cid, { cred, referer = 'https://www.bilibili.com/' } = {}) {
+    await throttle();
+    const res = await fetchImpl(`${API_ORIGIN}/x/v1/dm/list.so?oid=${encodeURIComponent(cid)}`, {
+      headers: await buildHeaders(cred, referer),
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.status === 412 || res.status === 429) {
+      const mins = recordBan(`HTTP ${res.status}`);
+      throw new Error(`触发 B 站限流（HTTP ${res.status}），已自动熔断 ${mins} 分钟`);
+    }
+    if (!res.ok) {
+      throw new Error(`拉取弹幕失败 HTTP ${res.status}`);
+    }
+    const xml = await decodeDanmakuXmlResponse(res);
+    return parseDanmakuXml(xml);
+  }
+
+  async function getDanmaku(rawInput, {
+    page = 1,
+    startSec = null,
+    endSec = null,
+    keyword = '',
+    limit = 60,
+    sampling = 'even',
+  } = {}) {
+    const resolvedText = await resolveShortUrlIfNeeded(rawInput);
+    const idObj = parseVideoIdentifier(resolvedText);
+    if (!idObj) {
+      throw new Error('未识别到有效的 B 站 BV 号或 av 号（示例：BV1xx411c7mD）');
+    }
+    const cred = loadStoredCred();
+    const nav = await getNav({ cred });
+    const wbiImg = nav?.data?.wbi_img;
+    const viewParams = idObj.bvid ? { bvid: idObj.bvid } : { aid: idObj.aid };
+    const viewUrl = wbiImg
+      ? `${API_ORIGIN}/x/web-interface/wbi/view?${signWbi(viewParams, wbiImg, now())}`
+      : `${API_ORIGIN}/x/web-interface/view?${new URLSearchParams(viewParams).toString()}`;
+    const viewRes = await apiGetJson(viewUrl, { cred, useCache: true });
+    if (viewRes?.code !== 0 || !viewRes?.data) {
+      throw new Error(`读取视频信息失败：${viewRes?.message || `code=${viewRes?.code}`}`);
+    }
+    const d = viewRes.data;
+    const bvid = String(d.bvid || idObj.bvid || '');
+    const pages = Array.isArray(d.pages) ? d.pages : [];
+    const pageNum = Math.max(1, Math.trunc(Number(page) || 1));
+    const pageObj = pages[pageNum - 1] || pages[0] || null;
+    const cid = String(pageObj?.cid || d.cid || '');
+    if (!cid) {
+      throw new Error('未获取到该视频的弹幕 cid');
+    }
+    const referer = bvid ? `https://www.bilibili.com/video/${bvid}/` : 'https://www.bilibili.com/';
+    const allItems = await fetchRawDanmakuByCid(cid, { cred, referer });
+
+    const hasStart = startSec !== null && startSec !== undefined && startSec !== '' && Number.isFinite(Number(startSec));
+    const hasEnd = endSec !== null && endSec !== undefined && endSec !== '' && Number.isFinite(Number(endSec));
+    const minSec = hasStart ? Math.max(0, Number(startSec)) : null;
+    const maxSec = hasEnd ? Math.max(0, Number(endSec)) : null;
+    const kwLower = String(keyword || '').trim().toLowerCase();
+
+    const filtered = allItems.filter((it) => {
+      if (minSec !== null && it.timeSec < minSec) return false;
+      if (maxSec !== null && it.timeSec > maxSec) return false;
+      if (kwLower && !it.text.toLowerCase().includes(kwLower)) return false;
+      return true;
+    });
+
+    const normSampling = sampling === 'chronological' ? 'chronological' : 'even';
+    const cap = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 60)));
+    const summary = summarizeDanmakuList(filtered, { sampleLimit: cap, sampling: normSampling });
+
+    return {
+      ok: true,
+      bvid,
+      cid,
+      title: String(d.title || ''),
+      durationSec: Number(pageObj?.duration || d.duration || 0),
+      page: pageNum,
+      totalFetched: allItems.length,
+      matchedCount: filtered.length,
+      sampling: normSampling,
+      ...(minSec !== null || maxSec !== null ? { timeFilter: { startSec: minSec, endSec: maxSec } } : {}),
+      ...(kwLower ? { keyword: String(keyword).trim() } : {}),
+      ...(summary.hotPhrases ? { hotPhrases: summary.hotPhrases } : {}),
+      ...(summary.peakMoments ? { peakMoments: summary.peakMoments } : {}),
+      items: summary.samples,
+    };
+  }
+
   async function readVideo(rawInput, {
     page = 0,
     includeSubtitles = true,
     includeComments = true,
+    includeDanmaku = true,
     includeAudio = true,
     visual = 'none',
     gridSheetStart = 1,
     gridSheetCount = 1,
     maxSubtitleLines = 120,
     maxComments = 10,
+    maxDanmaku = 30,
   } = {}) {
     const resolvedText = await resolveShortUrlIfNeeded(rawInput);
     const idObj = parseVideoIdentifier(resolvedText);
@@ -1538,6 +1782,16 @@ export function createBiliClient({
           ];
           const normal = Array.isArray(repRes.data.replies) ? repRes.data.replies.map((r) => mapComment(r)) : [];
           summary.comments = [...tops, ...normal].slice(0, ps);
+        }
+      } catch {}
+    }
+
+    const dmCap = Math.min(80, Math.max(0, Math.trunc(Number(maxDanmaku) || 0)));
+    if (includeDanmaku && dmCap > 0 && cid) {
+      try {
+        const rawDm = await fetchRawDanmakuByCid(cid, { cred, referer });
+        if (rawDm.length > 0) {
+          summary.danmaku = summarizeDanmakuList(rawDm, { sampleLimit: dmCap, sampling: 'even' });
         }
       } catch {}
     }
@@ -2351,7 +2605,7 @@ export function createBiliClient({
     let resolvedOid = String(oid || '').trim();
     let resolvedBvid = String(bvid || '').trim();
     if (!resolvedOid && resolvedBvid) {
-      const v = await readVideo(resolvedBvid, { includeSubtitles: false, includeComments: false });
+      const v = await readVideo(resolvedBvid, { includeSubtitles: false, includeComments: false, includeDanmaku: false, includeAudio: false });
       resolvedOid = v.aid;
       resolvedBvid = v.bvid;
     }
@@ -2612,7 +2866,7 @@ export function createBiliClient({
     let resolvedBvid = parsed?.bvid || '';
     let resolvedAid = parsed?.aid || '';
     if (!resolvedBvid && resolvedAid) {
-      const v = await readVideo(resolvedAid, { includeSubtitles: false, includeComments: false });
+      const v = await readVideo(resolvedAid, { includeSubtitles: false, includeComments: false, includeDanmaku: false, includeAudio: false });
       resolvedBvid = v.bvid;
       resolvedAid = v.aid;
     }
@@ -2674,7 +2928,7 @@ export function createBiliClient({
 
     let resolvedOid = String(oid || '').trim();
     if (!resolvedOid && target) {
-      const v = await readVideo(target, { includeSubtitles: false, includeComments: false });
+      const v = await readVideo(target, { includeSubtitles: false, includeComments: false, includeDanmaku: false, includeAudio: false });
       resolvedOid = v.aid;
     }
     if (!resolvedOid) {
@@ -2765,6 +3019,7 @@ export function createBiliClient({
     getUserVideos,
     checkRelation,
     readVideo,
+    getDanmaku,
     fetchAudioStream,
     searchVideos,
     searchUsers,

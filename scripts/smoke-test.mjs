@@ -846,4 +846,62 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.ok(seenUrls.some((u) => u.includes('/x/space/wbi/arc/search') && u.includes('mid=12345') && u.includes('order=click')));
 }
 
+// 17. Danmaku XML decompression (deflate-raw), summary in readVideo, and bili_get_danmaku filtering
+{
+  const zlib = await import('node:zlib');
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const sampleXml = `<?xml version="1.0" encoding="UTF-8"?><i>
+    <d p="5.2,1,25,16777215,1700000001,0,abc,1">前方高能 &amp; 核能</d>
+    <d p="16.1,1,25,16777215,1700000002,0,abc,2">哈哈哈哈</d>
+    <d p="17.5,1,25,16777215,1700000003,0,abc,3">哈哈哈哈</d>
+    <d p="18.0,1,25,16777215,1700000004,0,abc,4">哈哈哈哈</d>
+    <d p="19.3,1,25,16777215,1700000005,0,abc,5">设计师出来挨打</d>
+    <d p="22.8,1,25,16777215,1700000006,0,abc,6">&lt;名场面&gt; 设计师出来挨打</d>
+    <d p="95.0,1,25,16777215,1700000007,0,abc,7">结尾再来一波</d>
+  </i>`;
+  const compressed = zlib.deflateRawSync(Buffer.from(sampleXml, 'utf8'));
+
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({ code: 0, data: { isLogin: false } }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/view')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          bvid: 'BV11R3G6VEtu',
+          aid: 111,
+          cid: 40299530199,
+          title: '弹幕测试视频',
+          duration: 120,
+          owner: { mid: 1, name: 'TestUP' },
+          stat: { view: 100, like: 10, coin: 2, favorite: 3, reply: 4, danmaku: 7 },
+          pages: [{ cid: 40299530199, part: 'P1', duration: 120 }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/v1/dm/list.so')) {
+      return new Response(compressed, { status: 200, headers: { 'content-type': 'text/xml' } });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, throttleGapMs: 0 });
+  const rv = await bili.readVideo('BV11R3G6VEtu', { visual: 'none', includeAudio: false, includeComments: false, maxDanmaku: 10 });
+  assert.equal(rv.danmaku.totalFetched, 7);
+  assert.equal(rv.danmaku.hotPhrases[0].text, '哈哈哈哈');
+  assert.equal(rv.danmaku.hotPhrases[0].count, 3);
+  assert.equal(rv.danmaku.peakMoments[0].range, '00:15-00:30');
+  assert.equal(rv.danmaku.peakMoments[0].count, 5);
+  assert.equal(rv.danmaku.samples[0].text, '前方高能 & 核能');
+
+  const dmFiltered = await bili.getDanmaku('BV11R3G6VEtu', { startSec: 15, endSec: 30, keyword: '设计师', sampling: 'chronological' });
+  assert.equal(dmFiltered.ok, true);
+  assert.equal(dmFiltered.totalFetched, 7);
+  assert.equal(dmFiltered.matchedCount, 2);
+  assert.equal(dmFiltered.items[1].text, '<名场面> 设计师出来挨打');
+}
+
 console.log('✅ All smoke tests passed!');
