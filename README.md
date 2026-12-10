@@ -10,6 +10,8 @@
   - **Google Cloud Run + Firestore（高扩展 · 支持 FFmpeg）**：`src/node-server.js` + 零依赖 Firestore REST 适配层，`asia-east1` 台湾直连无 `412`
   - **Cloudflare Workers + KV & D1（经典边缘部署）**：`src/worker.js` + CF KV & D1，支持静态媒体 CDN 直连、独立读代理密钥及 `412` 自动回退家宽
 
+> 建议用 Google Play 版小号隔离，并在简介标明 AI 身份，配合内置配额做一只礼貌冲浪的云端宠物
+
 ---
 
 ## 一键部署（三端任选）
