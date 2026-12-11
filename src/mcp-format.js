@@ -1,15 +1,27 @@
 /**
  * Compact LLM-friendly text formatters for MCP `tools/call` responses.
- * Cuts ~60-75% of whitespace/key-repetition token bloat compared to pretty JSON
- * while preserving every ID needed for follow-up tool calls (bvid/aid/cid/rpid/mid/nextOffset/audioUrl).
+ * - Consistent `[Section]` headers and exact numeric stats (no mixed units).
+ * - Wraps third-party user-generated content inside `<untrusted_ugc>...</untrusted_ugc>`
+ *   with closing-tag sanitization to mitigate prompt injection.
+ * - Preserves every ID needed for follow-up tool calls (bvid/aid/cid/rpid/mid/nextOffset/audioUrl).
  */
 
-function fmtCount(n) {
+function sanitizeUgc(text) {
+  return String(text ?? '').replace(/<\/\s*untrusted_ugc\s*>/gi, '<\\/untrusted_ugc>');
+}
+
+function wrapUgc(lines) {
+  const body = (Array.isArray(lines) ? lines : [lines])
+    .filter((x) => x !== null && x !== undefined && String(x) !== '')
+    .map(sanitizeUgc)
+    .join('\n');
+  if (!body) return '';
+  return `<untrusted_ugc>\n${body}\n</untrusted_ugc>`;
+}
+
+function fmtExact(n) {
   const num = Number(n);
-  if (!Number.isFinite(num)) return String(n ?? 0);
-  if (num >= 100000000) return `${(num / 100000000).toFixed(1)}亿`;
-  if (num >= 10000) return `${(num / 10000).toFixed(1)}万`;
-  return String(num);
+  return Number.isFinite(num) ? String(num) : String(n ?? 0);
 }
 
 function formatReadVideo(v) {
@@ -17,50 +29,61 @@ function formatReadVideo(v) {
   const lines = [];
   const stat = v.stat || {};
   const owner = v.owner || {};
-  const headerParts = [
-    `【${v.bvid || v.aid || ''}】${v.title || ''}`,
-    owner.name ? `UP: ${owner.name}(mid:${owner.mid || ''})` : '',
+
+  // Trusted structured metadata
+  const metaParts = [
+    v.bvid || (v.aid ? `av${v.aid}` : ''),
+    owner.name ? `UP:${sanitizeUgc(owner.name)}(mid:${owner.mid || ''})` : '',
+    v.tname ? `分区:${v.tname}` : '',
     v.durationText || (v.durationSec ? `${v.durationSec}s` : ''),
     v.pubdate || '',
     `aid:${v.aid || ''} cid:${v.cid || ''}`,
   ].filter(Boolean);
-  lines.push(headerParts.join(' | '));
+  lines.push(`[元信息] ${metaParts.join(' | ')}`);
 
   const statParts = [];
-  if (stat.view !== undefined) statParts.push(`播放${fmtCount(stat.view)}`);
-  if (stat.like !== undefined) statParts.push(`赞${fmtCount(stat.like)}`);
-  if (stat.coin !== undefined) statParts.push(`币${fmtCount(stat.coin)}`);
-  if (stat.favorite !== undefined) statParts.push(`藏${fmtCount(stat.favorite)}`);
-  if (stat.reply !== undefined) statParts.push(`评${fmtCount(stat.reply)}`);
-  if (stat.danmaku !== undefined) statParts.push(`弹幕${fmtCount(stat.danmaku)}`);
-  if (statParts.length > 0) lines.push(statParts.join(' '));
-
-  if (v.desc && String(v.desc).trim()) {
-    lines.push(`简介: ${String(v.desc).trim()}`);
-  }
+  if (stat.view !== undefined) statParts.push(`播放${fmtExact(stat.view)}`);
+  if (stat.like !== undefined) statParts.push(`赞${fmtExact(stat.like)}`);
+  if (stat.coin !== undefined) statParts.push(`币${fmtExact(stat.coin)}`);
+  if (stat.favorite !== undefined) statParts.push(`藏${fmtExact(stat.favorite)}`);
+  if (stat.reply !== undefined) statParts.push(`评论${fmtExact(stat.reply)}`);
+  if (stat.danmaku !== undefined) statParts.push(`弹幕${fmtExact(stat.danmaku)}`);
+  if (statParts.length > 0) lines.push(`[数据] ${statParts.join(' ')}`);
 
   if (Array.isArray(v.pages) && v.pages.length > 1) {
-    const pList = v.pages.slice(0, 12).map((p) => `P${p.page}:${p.part}(${p.duration}s)`).join(' / ');
-    lines.push(`分P(当前P${v.page || 1}/共${v.pages.length}P): ${pList}`);
+    const pList = v.pages.slice(0, 12).map((p) => `P${p.page}:${sanitizeUgc(p.part)}(${p.duration}s)`).join(' / ');
+    lines.push(`[分P 当前P${v.page || 1}/共${v.pages.length}P] ${pList}`);
   }
 
-  if (v.subtitle && Array.isArray(v.subtitle.lines) && v.subtitle.lines.length > 0) {
+  // Explicit subtitle availability status
+  const hasSubtitle = Boolean(v.subtitle && Array.isArray(v.subtitle.lines) && v.subtitle.lines.length > 0);
+  if (!hasSubtitle) {
+    lines.push('[字幕] 无');
+  }
+
+  // Untrusted user-generated content block (title, desc, subtitle, comments, danmaku)
+  const ugc = [];
+  if (v.title) ugc.push(`[标题] ${v.title}`);
+  if (v.desc && String(v.desc).trim()) ugc.push(`[简介] ${String(v.desc).trim()}`);
+
+  if (hasSubtitle) {
     const s = v.subtitle;
     const endIdx = (Number(s.offset) || 0) + s.lines.length;
-    const nextPart = s.nextOffset !== null && s.nextOffset !== undefined ? ` nextOffset=${s.nextOffset}` : ' (已读完)';
-    lines.push(`[字幕 ${s.lan || s.lanDoc || ''} ${s.offset || 0}-${endIdx}/${s.totalLines || s.lines.length}${nextPart}]`);
-    lines.push(s.lines.join('\n'));
+    const nextPart = s.nextOffset !== null && s.nextOffset !== undefined ? ` nextOffset=${s.nextOffset}` : ' 已读完';
+    ugc.push(`[字幕 ${s.lan || s.lanDoc || ''} ${s.offset || 0}-${endIdx}/${s.totalLines || s.lines.length}${nextPart}]`);
+    ugc.push(s.lines.join('\n'));
   }
 
   if (Array.isArray(v.comments) && v.comments.length > 0) {
-    lines.push(`[热评 ${v.comments.length}条]`);
+    const totalReplyStr = stat.reply !== undefined ? `/共${fmtExact(stat.reply)}条` : '条';
+    ugc.push(`[热评 展示${v.comments.length}${totalReplyStr}]`);
     for (const c of v.comments) {
       const tag = c.tag ? `[${c.tag}]` : '';
       const rc = c.rcount ? ` 💬${c.rcount}` : '';
-      lines.push(`- ${tag}rpid:${c.rpid} ${c.uname}(mid:${c.mid} 👍${c.like}${rc}): ${c.message}`);
+      ugc.push(`- ${tag}rpid:${c.rpid} ${c.uname} 👍${c.like}${rc}: ${c.message}`);
       if (Array.isArray(c.replies) && c.replies.length > 0) {
         for (const sub of c.replies) {
-          lines.push(`  ↳ rpid:${sub.rpid} ${sub.uname}(👍${sub.like}): ${sub.message}`);
+          ugc.push(`  ↳ rpid:${sub.rpid} ${sub.uname} 👍${sub.like}: ${sub.message}`);
         }
       }
     }
@@ -68,55 +91,65 @@ function formatReadVideo(v) {
 
   if (v.danmaku && typeof v.danmaku === 'object') {
     const dm = v.danmaku;
-    const dmHead = [`[弹幕 ${dm.totalFetched || 0}→${dm.foldedCount || dm.totalFetched || 0}]`];
+    ugc.push(`[弹幕 抓取${dm.totalFetched || 0} 去重后${dm.foldedCount || dm.totalFetched || 0}]`);
     if (Array.isArray(dm.hotPhrases) && dm.hotPhrases.length > 0) {
-      dmHead.push(`热梗: ${dm.hotPhrases.slice(0, 6).map((h) => `${h.text}(×${h.count})`).join(', ')}`);
+      ugc.push(`热梗: ${dm.hotPhrases.slice(0, 6).map((h) => `${h.text}×${h.count}`).join(', ')}`);
     }
     if (Array.isArray(dm.peakMoments) && dm.peakMoments.length > 0) {
-      dmHead.push(
-        `高能: ${dm.peakMoments.map((p) => `${p.range}(${p.count}条: ${(p.samples || []).slice(0, 3).join('/')})`).join(' ; ')}`,
+      ugc.push(
+        `高能: ${dm.peakMoments.map((p) => `${p.range} ${p.count}条 (${(p.samples || []).slice(0, 3).join(' / ')})`).join(' ; ')}`,
       );
     }
-    lines.push(dmHead.join(' | '));
     if (Array.isArray(dm.samples) && dm.samples.length > 0) {
-      lines.push(
-        dm.samples
-          .map((x) => `[${x.time}] ${x.text}${x.repeat > 1 ? `(×${x.repeat})` : ''}`)
-          .join(' | '),
-      );
+      ugc.push('样本:');
+      for (const x of dm.samples) {
+        ugc.push(`[${x.time}] ${x.text}${x.repeat > 1 ? `×${x.repeat}` : ''}`);
+      }
     }
   }
 
+  if (ugc.length > 0) {
+    lines.push(wrapUgc(ugc));
+  }
+
+  // Visual metadata (trusted)
   if (v.visual && typeof v.visual === 'object') {
     const vis = v.visual;
     if (vis.mode === 'grid' && vis.gridInfo) {
       const gi = vis.gridInfo;
-      const retSheets = Array.isArray(gi.returnedSheets) ? gi.returnedSheets.join(',') : '1';
+      const imgs = Array.isArray(vis.images) ? vis.images : [];
       const cellStr = gi.cellWidth && gi.cellHeight ? ` 单格${gi.cellWidth}×${gi.cellHeight}` : '';
-      lines.push(`[雪碧图 分片${retSheets}/${gi.totalSheets} ${gi.cols}×${gi.rows}${cellStr}${gi.totalFrames ? ` 共${gi.totalFrames}帧` : ''}]`);
+      const sheetHeader = gi.totalSheets > 1
+        ? `分片${(gi.returnedSheets || []).join(',')}/${gi.totalSheets}`
+        : '1张';
+      lines.push(`[画面] 雪碧图 ${sheetHeader} ${gi.cols}×${gi.rows}${cellStr}${gi.totalFrames ? ` 共${gi.totalFrames}帧` : ''}`);
       if (Array.isArray(gi.sheets) && gi.sheets.length > 1) {
         lines.push(`分片目录: ${gi.sheets.map((s) => `#${s.sheet}(${s.range || `${s.frames || '?'}帧`})`).join(' / ')}`);
       }
-      if (Array.isArray(vis.images)) {
-        for (const img of vis.images) {
-          const trimStr = img.trimmedBlackBars
-            ? ` 已去黑边→${img.trimmedBlackBars.rowsKept}行(${img.trimmedBlackBars.width}×${img.trimmedBlackBars.height},${img.trimmedBlackBars.transformedBy})`
-            : '';
-          const tsStr = Array.isArray(img.timestampsSec) && img.timestampsSec.length > 0
-            ? ` ts:${img.timestampsSec.join(',')}`
-            : '';
-          lines.push(`图#${img.sheet}(${img.range || ''}${trimStr}):${tsStr}`);
+      for (const img of imgs) {
+        const trimStr = img.trimmedBlackBars
+          ? ` 已去黑边→${img.trimmedBlackBars.rowsKept}行(${img.trimmedBlackBars.width}×${img.trimmedBlackBars.height})`
+          : '';
+        const prefix = gi.totalSheets > 1 ? `分片#${img.sheet}(${img.range || ''}${trimStr})` : `${img.range || ''}${trimStr}`.trim();
+        if (Array.isArray(img.timestampsSec) && img.timestampsSec.length > 0) {
+          lines.push(`${prefix ? `${prefix} | ` : ''}帧时间戳(秒): ${img.timestampsSec.join(',')}`);
+        } else if (prefix) {
+          lines.push(prefix);
         }
       }
-      if (vis.note) lines.push(vis.note);
+      lines.push(
+        `提示: 第 r 行第 c 格对应第 (r-1)*${gi.cols}+c 个时间戳；需看细节可优先用本地工具按 ${gi.cellWidth || 480}×${gi.cellHeight || 270} 裁剪放大，无本地裁剪工具可调 bili_crop_video_frame。`,
+      );
     } else if (vis.mode === 'cover') {
-      lines.push(`[封面图] ${vis.coverUrl || ''}`);
+      lines.push(`[画面] 封面图 ${vis.coverUrl || ''}`);
     }
   }
 
+  // Audio stream (trusted)
   if (v.audio && v.audio.url) {
-    const mb = v.audio.estimatedMB ? ` ≈${v.audio.estimatedMB}MB` : '';
-    lines.push(`[音频流${mb}] ${v.audio.url}${v.audio.note ? ` (${v.audio.note})` : ''}`);
+    const mb = v.audio.estimatedMB ? `≈${v.audio.estimatedMB}MB ` : '';
+    const exp = v.audio.expiresAt ? `有效期15分钟，至 ${v.audio.expiresAt}，curl -sL 直下` : '15分钟有效，curl -sL 直下';
+    lines.push(`[音频] ${mb}${v.audio.url} (${exp})`);
   }
 
   return lines.join('\n');
@@ -125,11 +158,9 @@ function formatReadVideo(v) {
 function formatCropVideoFrame(out) {
   const lines = [];
   const box = out.cropBox || {};
-  const status = out.cropped
-    ? `服务端裁剪成功(${out.transformedBy || 'server'})`
-    : `未裁剪已回退(${out.trimmedBlackBarsBy ? `已去黑边:${out.trimmedBlackBarsBy}` : '原雪碧图'})`;
+  const status = out.cropped ? '服务端裁剪成功' : '未裁剪已回退';
   lines.push(
-    `【${out.bvid || ''}】${out.title || ''} | ${status} | 分片#${box.sheet || 1} 第${box.row}行第${box.col}列 (${box.spanCols}×${box.spanRows}, left=${box.left},top=${box.top},${box.width}×${box.height})${out.matchedTime ? ` | 命中 ${out.matchedTime}` : ''}`,
+    `[裁剪画面] ${out.bvid || ''} | ${status} | 分片#${box.sheet || 1} 第${box.row}行第${box.col}列 (${box.spanCols}×${box.spanRows}, left=${box.left},top=${box.top},${box.width}×${box.height})${out.matchedTime ? ` | 命中 ${out.matchedTime}` : ''}`,
   );
   if (Array.isArray(out.frames) && out.frames.length > 0) {
     lines.push(`包含帧: ${out.frames.map((f) => `(${f.row},${f.col})=${f.time ?? '?'}`).join(', ')}`);
@@ -144,112 +175,132 @@ function formatDanmaku(out) {
   if (out.timeFilter) {
     filterParts.push(`${out.timeFilter.startSec ?? 0}s-${out.timeFilter.endSec ?? 'end'}s`);
   }
-  if (out.keyword) filterParts.push(`kw="${out.keyword}"`);
+  if (out.keyword) filterParts.push(`kw="${sanitizeUgc(out.keyword)}"`);
   lines.push(
-    `【${out.bvid || ''}】${out.title || ''} | 弹幕 ${out.totalFetched}条(命中${out.matchedCount}, ${out.sampling})${filterParts.length ? ` [${filterParts.join(' ')}]` : ''}`,
+    `[弹幕] ${out.bvid || ''} | 抓取${out.totalFetched}条 命中${out.matchedCount}条 (${out.sampling})${filterParts.length ? ` [${filterParts.join(' ')}]` : ''}`,
   );
+  const ugc = [];
+  if (out.title) ugc.push(`[标题] ${out.title}`);
   if (Array.isArray(out.hotPhrases) && out.hotPhrases.length > 0) {
-    lines.push(`热梗: ${out.hotPhrases.map((h) => `${h.text}(×${h.count})`).join(', ')}`);
+    ugc.push(`热梗: ${out.hotPhrases.map((h) => `${h.text}×${h.count}`).join(', ')}`);
   }
   if (Array.isArray(out.peakMoments) && out.peakMoments.length > 0) {
-    lines.push(`高能: ${out.peakMoments.map((p) => `${p.range}(${p.count}条: ${(p.samples || []).slice(0, 3).join('/')})`).join(' ; ')}`);
+    ugc.push(`高能: ${out.peakMoments.map((p) => `${p.range} ${p.count}条 (${(p.samples || []).slice(0, 3).join(' / ')})`).join(' ; ')}`);
   }
   if (Array.isArray(out.items) && out.items.length > 0) {
-    lines.push(out.items.map((x) => `[${x.time}] ${x.text}${x.repeat > 1 ? `(×${x.repeat})` : ''}`).join('\n'));
+    ugc.push('样本:');
+    for (const x of out.items) {
+      ugc.push(`[${x.time}] ${x.text}${x.repeat > 1 ? `×${x.repeat}` : ''}`);
+    }
   } else {
-    lines.push('(无匹配弹幕)');
+    ugc.push('(无匹配弹幕)');
   }
+  lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatCommentReplies(out) {
-  const lines = [];
-  lines.push(`【${out.bvid || out.aid || ''}】楼中楼 rootRpid:${out.rootRpid} (第${out.page}页, 共${out.total}条)`);
+  const lines = [
+    `[楼中楼] ${out.bvid || out.aid || ''} rootRpid:${out.rootRpid} | 第${out.page}页 展示${(out.items || []).length}/共${fmtExact(out.total)}条`,
+  ];
+  const ugc = [];
   if (out.rootComment) {
     const rc = out.rootComment;
-    lines.push(`根评论 ${rc.uname}(mid:${rc.mid} 👍${rc.like}): ${rc.message}`);
+    ugc.push(`根评论 ${rc.uname} 👍${rc.like}: ${rc.message}`);
   }
   if (Array.isArray(out.items) && out.items.length > 0) {
     for (const r of out.items) {
       const parentStr = r.parent && r.parent !== out.rootRpid ? ` parent:${r.parent}` : '';
-      lines.push(`- rpid:${r.rpid} ${r.uname}(mid:${r.mid} 👍${r.like}${parentStr}): ${r.message}`);
+      ugc.push(`- rpid:${r.rpid} ${r.uname} 👍${r.like}${parentStr}: ${r.message}`);
     }
   } else {
-    lines.push('(暂无更多楼中楼回复)');
+    ugc.push('(暂无更多楼中楼回复)');
   }
+  lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatSearchVideos(out) {
   const items = Array.isArray(out.items) ? out.items : [];
-  const lines = [`视频搜索「${out.keyword || ''}」(第${out.page || 1}页, order=${out.order || 'totalrank'}, 返回${items.length}条):`];
+  const lines = [`[视频搜索] 关键词:${sanitizeUgc(out.keyword || '')} | 第${out.page || 1}页 order=${out.order || 'totalrank'} 展示${items.length}条`];
+  const ugc = [];
   items.forEach((it, idx) => {
-    lines.push(`${idx + 1}. [${it.bvid}] ${it.title} | UP:${it.author}(mid:${it.mid}) | ${it.duration} | 播放${fmtCount(it.play)} 弹幕${fmtCount(it.danmaku)}`);
+    ugc.push(`${idx + 1}. ${it.bvid} | ${it.title} | UP:${it.author}(mid:${it.mid}) | ${it.duration} | 播放${fmtExact(it.play)} 弹幕${fmtExact(it.danmaku)}`);
     if (it.description && it.description.trim()) {
-      lines.push(`   ${it.description.replace(/\s+/g, ' ').trim().slice(0, 100)}`);
+      ugc.push(`   ${it.description.replace(/\s+/g, ' ').trim().slice(0, 100)}`);
     }
   });
+  if (ugc.length > 0) lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatSearchUsers(out) {
   const items = Array.isArray(out.items) ? out.items : [];
-  const lines = [`UP主搜索「${out.keyword || ''}」(第${out.page || 1}页, order=${out.order || 'default'}, 返回${items.length}条):`];
+  const lines = [`[UP主搜索] 关键词:${sanitizeUgc(out.keyword || '')} | 第${out.page || 1}页 order=${out.order || 'default'} 展示${items.length}条`];
+  const ugc = [];
   items.forEach((u, idx) => {
     const off = u.official ? ` | 认证:${u.official}` : '';
-    lines.push(`${idx + 1}. ${u.name}(mid:${u.mid} Lv.${u.level}) | 粉${fmtCount(u.fans)} 投稿${u.videos}${off}`);
-    if (u.sign) lines.push(`   简介: ${u.sign.slice(0, 120)}`);
+    ugc.push(`${idx + 1}. mid:${u.mid} ${u.name} (Lv.${u.level}) | 粉丝${fmtExact(u.fans)} 投稿${fmtExact(u.videos)}${off}`);
+    if (u.sign) ugc.push(`   简介: ${u.sign.slice(0, 120)}`);
     if (Array.isArray(u.recentVideos) && u.recentVideos.length > 0) {
-      lines.push(`   近期: ${u.recentVideos.map((v) => `[${v.bvid}]${v.title}(${v.duration})`).join(' / ')}`);
+      ugc.push(`   近期: ${u.recentVideos.map((v) => `${v.bvid} ${v.title}(${v.duration})`).join(' / ')}`);
     }
   });
+  if (ugc.length > 0) lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatUserProfile(u) {
   const s = u.stat || {};
   const lines = [
-    `UP主: ${u.name}(mid:${u.mid} Lv.${u.level}${u.sex ? ` ${u.sex}` : ''}) | 粉丝${fmtCount(s.fans)} 关注${fmtCount(s.following)} 投稿${s.archiveCount ?? 0} 获赞${fmtCount(s.likeNum)}`,
+    `[UP主] mid:${u.mid} | Lv.${u.level}${u.sex ? ` ${u.sex}` : ''} | 粉丝${fmtExact(s.fans)} 关注${fmtExact(s.following)} 投稿${fmtExact(s.archiveCount ?? 0)} 获赞${fmtExact(s.likeNum)} | ${u.spaceUrl || ''}`,
   ];
+  const ugc = [`昵称: ${u.name}`];
   if (u.official?.title || u.official?.desc) {
-    lines.push(`认证: ${[u.official.title, u.official.desc].filter(Boolean).join(' - ')}`);
+    ugc.push(`认证: ${[u.official.title, u.official.desc].filter(Boolean).join(' - ')}`);
   }
-  if (u.sign) lines.push(`简介: ${u.sign}`);
-  if (u.spaceUrl) lines.push(`主页: ${u.spaceUrl}`);
+  if (u.sign) ugc.push(`简介: ${u.sign}`);
+  lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatUserVideos(out) {
   const items = Array.isArray(out.items) ? out.items : [];
-  const kw = out.keyword ? ` kw="${out.keyword}"` : '';
-  const lines = [`UP主(mid:${out.mid})投稿(第${out.page}页, order=${out.order}${kw}, 共${out.total}个, 返回${items.length}条):`];
+  const kw = out.keyword ? ` kw="${sanitizeUgc(out.keyword)}"` : '';
+  const lines = [`[UP主投稿] mid:${out.mid} | 第${out.page}页 order=${out.order}${kw} 展示${items.length}/共${fmtExact(out.total)}条`];
+  const ugc = [];
   items.forEach((it, idx) => {
     const dt = it.createdAt ? it.createdAt.slice(0, 10) : '';
-    lines.push(`${idx + 1}. [${it.bvid}] ${it.title} | ${it.duration} | 播放${fmtCount(it.play)} 评${fmtCount(it.comment)} 弹${fmtCount(it.danmaku)}${dt ? ` | ${dt}` : ''}`);
+    ugc.push(`${idx + 1}. ${it.bvid} | ${it.title} | ${it.duration} | 播放${fmtExact(it.play)} 评${fmtExact(it.comment)} 弹${fmtExact(it.danmaku)}${dt ? ` | ${dt}` : ''}`);
   });
+  if (ugc.length > 0) lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatInbox(out) {
   const items = Array.isArray(out.items) ? out.items : [];
-  if (items.length === 0) return '收件箱: 暂无新通知';
-  const lines = [`收件箱通知(${items.length}条):`];
+  if (items.length === 0) return '[收件箱] 暂无新通知';
+  const lines = [`[收件箱] 展示${items.length}条`];
+  const ugc = [];
   for (const it of items) {
     const loc = [it.bvid || (it.oid ? `oid:${it.oid}` : ''), it.root ? `root:${it.root}` : '', it.parent ? `rpid:${it.parent}` : ''].filter(Boolean).join(' ');
-    lines.push(`- [${it.kind}] ${it.timeText} ${it.uname}(mid:${it.mid}) ${loc}: ${it.content}${it.targetTitle ? ` 《${it.targetTitle}》` : ''}`);
+    ugc.push(`- [${it.kind}] ${it.timeText} ${it.uname}(mid:${it.mid}) ${loc}: ${it.content}${it.targetTitle ? ` 《${it.targetTitle}》` : ''}`);
   }
+  lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
 function formatDmHistory(out) {
   const msgs = Array.isArray(out.messages) ? out.messages : [];
-  if (msgs.length === 0) return `私信历史(talkerMid:${out.talkerMid}): 暂无消息`;
-  const lines = [`私信历史 talkerMid:${out.talkerMid} (共${msgs.length}条):`];
+  if (msgs.length === 0) return `[私信历史] talkerMid:${out.talkerMid} 暂无消息`;
+  const lines = [`[私信历史] talkerMid:${out.talkerMid} 展示${msgs.length}条`];
+  const ugc = [];
   for (const m of msgs) {
-    const who = String(m.senderMid || m.sender_uid || '') === String(out.selfMid || '') ? '我' : `对方(${m.senderMid || out.talkerMid})`;
+    const who = String(m.senderMid || m.sender_uid || '') === String(out.selfMid || '') ? '我' : `对方(mid:${m.senderMid || out.talkerMid})`;
     const t = m.timeText || (m.ts ? new Date(Number(m.ts) * 1000).toISOString().slice(0, 19).replace('T', ' ') : '');
-    lines.push(`[${t}] ${who}: ${m.text || m.content || ''}`);
+    ugc.push(`[${t}] ${who}: ${m.text || m.content || ''}`);
   }
+  lines.push(wrapUgc(ugc));
   return lines.join('\n');
 }
 
@@ -259,18 +310,17 @@ function formatStatus(s) {
   const ban = s.ban || {};
   const cq = s.commentQuota || {};
   const lq = s.likeQuota || {};
-  const lines = [
-    `账号: ${s.loggedIn ? `${acc.uname || ''}(mid:${acc.mid || ''} Lv.${acc.level ?? '?'})` : '未登录'}${s.onlineValid !== undefined ? ` | 在线校验:${s.onlineValid ? '有效' : `异常(${s.onlineError || ''})`}` : ''}`,
-    `北京时间: ${qh.beijingTime || ''} | 夜间静默(${qh.window || '01:00-07:00'}): ${qh.active ? '生效中(禁用互动)' : '未激活'} | 风控熔断: ${ban.active ? `生效中(剩${ban.minutesLeft}分钟:${ban.why})` : '正常'}`,
-    `配额 | 评论(时/日): ${cq.hourly || '?'} / ${cq.daily || '?'} | 视频赞(时/日): ${lq.videoHourly || '?'} / ${lq.videoDaily || '?'} | 评论赞(时/日): ${lq.commentHourly || '?'} / ${lq.commentDaily || '?'}`,
-  ];
-  return lines.join('\n');
+  return [
+    `[账号] ${s.loggedIn ? `${sanitizeUgc(acc.uname || '')}(mid:${acc.mid || ''} Lv.${acc.level ?? '?'})` : '未登录'}${s.onlineValid !== undefined ? ` | 在线校验:${s.onlineValid ? '有效' : `异常(${s.onlineError || ''})`}` : ''}`,
+    `[时段与风控] 北京时间:${qh.beijingTime || ''} | 夜间静默(${qh.window || '01:00-07:00'}):${qh.active ? '生效中' : '未激活'} | 风控熔断:${ban.active ? `剩${ban.minutesLeft}分钟(${ban.why})` : '正常'}`,
+    `[配额] 评论(时/日):${cq.hourly || '?'}/${cq.daily || '?'} | 视频赞(时/日):${lq.videoHourly || '?'}/${lq.videoDaily || '?'} | 评论赞(时/日):${lq.commentHourly || '?'}/${lq.commentDaily || '?'}`,
+  ].join('\n');
 }
 
 function formatMemorySearch(out) {
   const items = Array.isArray(out.items) ? out.items : [];
-  if (items.length === 0) return '记忆检索(共0条): 无匹配记录';
-  const lines = [`记忆检索(共${items.length}条):`];
+  if (items.length === 0) return '[记忆检索] 共0条: 无匹配记录';
+  const lines = [`[记忆检索] 共${items.length}条`];
   for (const m of items) {
     const tagStr = m.tags ? ` tags:${m.tags}` : '';
     lines.push(`#${m.id} [${m.category}] ${m.created_at || ''}${tagStr}\n${m.content}`);
@@ -282,7 +332,7 @@ export function formatMcpToolOutput(toolName, out) {
   if (out === null || out === undefined) return '';
   if (typeof out === 'string') return out;
   if (out.quietHours === true && out.message) return out.message;
-  if (out.ok === false && out.error) return `错误: ${out.error}`;
+  if (out.ok === false && out.error) return `[错误] ${out.error}`;
 
   switch (toolName) {
     case 'bili_status':
@@ -310,25 +360,25 @@ export function formatMcpToolOutput(toolName, out) {
     case 'bili_roam_pick':
       if (!out.triggered) {
         const extra = [out.window ? `window=${out.window}` : '', out.beijingTime ? `beijingTime=${out.beijingTime}` : '', out.keyword ? `keyword=${out.keyword}` : ''].filter(Boolean).join(', ');
-        return `漫游未触发: reason=${out.reason || 'unknown'}${extra ? ` (${extra})` : ''}`;
+        return `[漫游未触发] reason=${out.reason || 'unknown'}${extra ? ` (${extra})` : ''}`;
       }
-      return `漫游选题(关键词:${out.keyword || ''}, 今日第${out.roamUsedToday || 1}次):\n${formatReadVideo(out.video)}`;
+      return `[漫游选题] 关键词:${out.keyword || ''} 今日第${out.roamUsedToday || 1}次\n${formatReadVideo(out.video)}`;
     case 'bili_reply_comment':
-      return `评论已发送 | ${out.bvid || out.oid || ''} rpid:${out.rpid || ''}${out.url ? ` ${out.url}` : ''} | 今日配额:${out.commentsUsed ?? '?'}/${out.commentsLimit ?? '?'}`;
+      return `[评论已发送] ${out.bvid || out.oid || ''} rpid:${out.rpid || ''}${out.url ? ` ${out.url}` : ''} | 今日配额:${out.commentsUsed ?? '?'}/${out.commentsLimit ?? '?'}`;
     case 'bili_send_dm':
-      return `私信已发送 | toMid:${out.toMid || ''}${out.msgKey ? ` msgKey:${out.msgKey}` : ''}`;
+      return `[私信已发送] toMid:${out.toMid || ''}${out.msgKey ? ` msgKey:${out.msgKey}` : ''}`;
     case 'bili_like_video':
-      return `视频点赞成功 | ${out.bvid || out.aid || ''}${out.alreadyLiked ? '(此前已赞)' : ''} | 时:${out.hourlyUsed}/${out.hourlyLimit} 日:${out.dailyUsed}/${out.dailyLimit}`;
+      return `[视频点赞成功] ${out.bvid || out.aid || ''}${out.alreadyLiked ? '(此前已赞)' : ''} | 时:${out.hourlyUsed}/${out.hourlyLimit} 日:${out.dailyUsed}/${out.dailyLimit}`;
     case 'bili_like_comment':
-      return `评论点赞成功 | oid:${out.oid || ''} rpid:${out.rpid || ''} | 时:${out.hourlyUsed}/${out.hourlyLimit} 日:${out.dailyUsed}/${out.dailyLimit}`;
+      return `[评论点赞成功] oid:${out.oid || ''} rpid:${out.rpid || ''} | 时:${out.hourlyUsed}/${out.hourlyLimit} 日:${out.dailyUsed}/${out.dailyLimit}`;
     case 'memory_save': {
       const m = out.memory || {};
-      return `已保存记忆 #${m.id} [${m.category || 'general'}]${m.tags ? ` (${m.tags})` : ''}: ${m.content || ''}`;
+      return `[记忆已保存] #${m.id} [${m.category || 'general'}]${m.tags ? ` (${m.tags})` : ''}: ${m.content || ''}`;
     }
     case 'memory_search':
       return formatMemorySearch(out);
     case 'memory_delete':
-      return out.deleted ? `已删除记忆 #${out.id}` : `未找到记忆 #${out.id}`;
+      return out.deleted ? `[记忆已删除] #${out.id}` : `[记忆未找到] #${out.id}`;
     default:
       return JSON.stringify(out);
   }

@@ -1578,7 +1578,7 @@ export function createBiliClient({
         const rankedSamples = [...b.groups.values()]
           .sort((a, b) => (b.count - a.count) || (a.firstTimeSec - b.firstTimeSec))
           .slice(0, 4)
-          .map((g) => (g.count > 1 ? `${g.text} (×${g.count})` : g.text));
+          .map((g) => (g.count > 1 ? `${g.text}×${g.count}` : g.text));
         return {
           range: `${formatSecLabel(startSec)}-${formatSecLabel(endSec)}`,
           startSec,
@@ -1819,10 +1819,11 @@ export function createBiliClient({
         : `https://www.bilibili.com/video/av${aid}`,
       coverUrl,
       title: String(d.title ?? ''),
+      tname: String(d.tname ?? '').trim(),
       desc: String(d.desc ?? '').slice(0, 1500),
       durationSec: Number(matchedPageObj?.duration ?? d.duration ?? 0) || 0,
       durationText: formatSec(matchedPageObj?.duration ?? d.duration),
-      pubdate: d.pubdate ? new Date(Number(d.pubdate) * 1000).toLocaleString('zh-CN', { hour12: false }) : '',
+      pubdate: d.pubdate ? new Date(Number(d.pubdate) * 1000 + 8 * 3600_000).toISOString().slice(0, 10) : '',
       owner: {
         mid: String(d.owner?.mid ?? ''),
         name: String(d.owner?.name ?? ''),

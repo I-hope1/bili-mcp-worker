@@ -141,7 +141,7 @@ const callRes = await worker.fetch(
 );
 assert.equal(callRes.status, 200);
 const callText = await callRes.text();
-assert.ok(callText.includes('账号:') && callText.includes('配额'), `Unexpected bili_status response: ${callText}`);
+assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexpected bili_status response: ${callText}`);
 
 // 7. Proxy fetch: read uses BILI_READ_PROXY_URL + BILI_READ_PROXY_TOKEN, falls back to home proxy on 412, writes always go to home proxy
 {
@@ -684,8 +684,9 @@ assert.ok(callText.includes('账号:') && callText.includes('配额'), `Unexpect
   assert.ok(!text2.includes('base64'), 'base64 must not leak into compact text');
   assert.ok(text2.includes('分片1,2/2'), 'must list returned sheets 1,2');
   assert.ok(text2.includes('共7帧'), 'must include total frames');
-  assert.ok(text2.includes('ts:0,5,10,15'), 'sheet 1 timestamps must be compactly merged');
-  assert.ok(text2.includes('ts:20,25,30'), 'sheet 2 timestamps must be compactly merged');
+  assert.ok(text2.includes('帧时间戳(秒): 0,5,10,15'), 'sheet 1 timestamps must be compactly merged');
+  assert.ok(text2.includes('帧时间戳(秒): 20,25,30'), 'sheet 2 timestamps must be compactly merged');
+  assert.ok(text2.includes('<untrusted_ugc>') && text2.includes('</untrusted_ugc>'), 'UGC must be isolated');
   assert.ok(text2.includes('00:00-00:15') && text2.includes('00:20-00:30'));
 
   // Request only sheet 2
@@ -706,7 +707,7 @@ assert.ok(callText.includes('账号:') && callText.includes('配额'), `Unexpect
   assert.equal(bodySheet2.result.content.length, 2);
   const textSheet2 = bodySheet2.result.content[0].text;
   assert.ok(textSheet2.includes('分片2/2'));
-  assert.ok(textSheet2.includes('ts:20,25,30'));
+  assert.ok(textSheet2.includes('帧时间戳(秒): 20,25,30'));
 }
 
 // 15. Video & comment like quota isolation + date regression guard on merge-on-flush
@@ -899,7 +900,7 @@ assert.ok(callText.includes('账号:') && callText.includes('配额'), `Unexpect
   assert.equal(hotTexts.get('？？？'), 3, 'all question-mark spam lengths must merge into concise ？？？');
   assert.equal(rv.danmaku.peakMoments[0].range, '00:15-00:30');
   assert.equal(rv.danmaku.peakMoments[0].count, 9);
-  assert.ok(rv.danmaku.peakMoments[0].samples.some((s) => s.includes('？？？ (×3)')));
+  assert.ok(rv.danmaku.peakMoments[0].samples.some((s) => s.includes('？？？×3')));
   assert.equal(rv.danmaku.samples[0].text, '前方高能 & 核能');
   const foldedHaha = rv.danmaku.samples.find((s) => s.text === '哈哈哈哈');
   assert.equal(foldedHaha.repeat, 3);
