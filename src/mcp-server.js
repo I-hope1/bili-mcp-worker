@@ -81,14 +81,16 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           gridSheetStart: { type: 'integer', description: '雪碧图起始分片号（从 1 开始，默认 1；长视频有多张雪碧图时可翻页查看后续分片）' },
           gridSheetCount: { type: 'integer', description: '本次返回几张雪碧图（1–3，默认 1；想一次看 2 张可传 2）' },
           includeAudio: { type: 'boolean', description: '是否返回 B 站 DASH 纯音频流链接与所需请求头，默认 true' },
-          maxSubtitleLines: { type: 'integer', description: '最多返回字幕行数，默认 80' },
-          maxComments: { type: 'integer', description: '最多返回热门评论条数，默认 10' },
+          maxSubtitleLines: { type: 'integer', description: '最多返回字幕行数，默认 80（传 0 跳过字幕，上限 1000）' },
+          subtitleOffset: { type: 'integer', description: '字幕起始行偏移（从 0 开始，默认 0；长视频续读下一段字幕时传入上次返回的 nextOffset）' },
+          subtitleStartSec: { type: 'number', description: '可选：按秒数直接定位字幕起始位置（例如传 600 从 10:00 开始读；仅在 subtitleOffset 为 0 时生效）' },
+          maxComments: { type: 'integer', description: '最多返回热门评论条数，默认 10（传 0 跳过评论，上限 30）' },
           maxDanmaku: { type: 'integer', description: '精选弹幕抽样条数，默认 30（传 0 关闭，上限 80；同时返回高能时段与高频刷屏梗）' },
         },
         required: ['target'],
       },
-      handler: async ({ target, visual = 'auto', gridSheetStart = 1, gridSheetCount = 1, includeAudio = true, maxSubtitleLines = 80, maxComments = 10, maxDanmaku = 30 }) =>
-        bili.readVideo(target, { visual, gridSheetStart, gridSheetCount, includeAudio, maxSubtitleLines, maxComments, maxDanmaku }),
+      handler: async ({ target, visual = 'auto', gridSheetStart = 1, gridSheetCount = 1, includeAudio = true, maxSubtitleLines = 80, subtitleOffset = 0, subtitleStartSec = null, maxComments = 10, maxDanmaku = 30 }) =>
+        bili.readVideo(target, { visual, gridSheetStart, gridSheetCount, includeAudio, maxSubtitleLines, subtitleOffset, subtitleStartSec, maxComments, maxDanmaku }),
     },
     {
       name: 'bili_get_danmaku',

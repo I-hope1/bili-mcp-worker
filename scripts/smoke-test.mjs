@@ -1026,4 +1026,108 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(thread.items[1].parent, '9002');
 }
 
+// 21. Subtitle pagination (subtitleOffset / subtitleStartSec) & maxSubtitleLines / maxComments edge cases (0, small, >400)
+{
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  let subtitleFetchCount = 0;
+  let replyFetchCount = 0;
+  const subBody = Array.from({ length: 650 }, (_, i) => ({
+    from: i * 2,
+    to: i * 2 + 1.8,
+    content: `字幕第${i + 1}行`,
+  }));
+  const fakeFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          isLogin: true,
+          wbi_img: {
+            img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+            sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+          },
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/wbi/view') || s.includes('/x/web-interface/view')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          bvid: 'BV11R3G6VEtu',
+          aid: 111,
+          cid: 222,
+          title: '字幕分页测试',
+          duration: 1300,
+          owner: { mid: 1, name: 'TestUP' },
+          stat: { view: 100, like: 10, coin: 2, favorite: 3, reply: 20, danmaku: 0 },
+          pages: [{ cid: 222, part: 'P1', duration: 1300 }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/player/wbi/v2')) {
+      subtitleFetchCount += 1;
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          subtitle: {
+            subtitles: [{ lan: 'ai-zh', lan_doc: '中文（自动生成）', subtitle_url: '//aisubtitle.hdslb.com/bfs/ai_subtitle/test.json' }],
+          },
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('aisubtitle.hdslb.com')) {
+      return new Response(JSON.stringify({ body: subBody }), { status: 200 });
+    }
+    if (s.includes('/x/v2/reply')) {
+      replyFetchCount += 1;
+      return new Response(JSON.stringify({ code: 0, data: { replies: [] } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, throttleGapMs: 0 });
+
+  // 1) maxSubtitleLines=0 and maxComments=0 must completely skip those upstream requests
+  const skipRes = await bili.readVideo('BV11R3G6VEtu', {
+    visual: 'none', includeAudio: false, maxDanmaku: 0, maxSubtitleLines: 0, maxComments: 0,
+  });
+  assert.equal(skipRes.subtitle, null);
+  assert.equal(subtitleFetchCount, 0, 'maxSubtitleLines=0 must skip subtitle fetch');
+  assert.equal(replyFetchCount, 0, 'maxComments=0 must skip comments fetch');
+
+  // 2) Small limit (5) must return exactly 5 lines (not forced up to 10) + valid nextOffset
+  const p1 = await bili.readVideo('BV11R3G6VEtu', {
+    visual: 'none', includeAudio: false, maxDanmaku: 0, maxComments: 0, maxSubtitleLines: 5, subtitleOffset: 0,
+  });
+  assert.equal(p1.subtitle.totalLines, 650);
+  assert.equal(p1.subtitle.offset, 0);
+  assert.equal(p1.subtitle.returnedLines, 5);
+  assert.equal(p1.subtitle.nextOffset, 5);
+  assert.equal(p1.subtitle.truncated, true);
+  assert.ok(p1.subtitle.lines[0].includes('字幕第1行'));
+  assert.ok(p1.subtitle.lines[4].includes('字幕第5行'));
+
+  // 3) Offset pagination + >400 lines cap (now up to 1000)
+  const p2 = await bili.readVideo('BV11R3G6VEtu', {
+    visual: 'none', includeAudio: false, maxDanmaku: 0, maxComments: 0, maxSubtitleLines: 600, subtitleOffset: 50,
+  });
+  assert.equal(p2.subtitle.offset, 50);
+  assert.equal(p2.subtitle.returnedLines, 600);
+  assert.equal(p2.subtitle.nextOffset, null);
+  assert.equal(p2.subtitle.truncated, false);
+  assert.ok(p2.subtitle.lines[0].includes('字幕第51行'));
+  assert.ok(p2.subtitle.lines[599].includes('字幕第650行'));
+
+  // 4) subtitleStartSec jump (200s -> line index 100, i.e., 第101行)
+  const p3 = await bili.readVideo('BV11R3G6VEtu', {
+    visual: 'none', includeAudio: false, maxDanmaku: 0, maxComments: 0, maxSubtitleLines: 3, subtitleStartSec: 200,
+  });
+  assert.equal(p3.subtitle.offset, 100);
+  assert.equal(p3.subtitle.returnedLines, 3);
+  assert.equal(p3.subtitle.nextOffset, 103);
+  assert.ok(p3.subtitle.lines[0].includes('字幕第101行'));
+}
+
 console.log('✅ All smoke tests passed!');

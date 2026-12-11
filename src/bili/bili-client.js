@@ -1722,6 +1722,8 @@ export function createBiliClient({
     gridSheetStart = 1,
     gridSheetCount = 1,
     maxSubtitleLines = 120,
+    subtitleOffset = 0,
+    subtitleStartSec = null,
     maxComments = 10,
     maxDanmaku = 30,
   } = {}) {
@@ -1792,7 +1794,9 @@ export function createBiliClient({
       comments: [],
     };
 
-    if (includeSubtitles && cid && wbiImg) {
+    const subLimitRaw = Number(maxSubtitleLines);
+    const subLimit = Number.isFinite(subLimitRaw) ? Math.min(1000, Math.max(0, Math.trunc(subLimitRaw))) : 120;
+    if (includeSubtitles && subLimit > 0 && cid && wbiImg) {
       try {
         const pUrl = `${API_ORIGIN}/x/player/wbi/v2?${signWbi({ bvid, cid }, wbiImg, now())}`;
         const pRes = await apiGetJson(pUrl, { cred, referer });
@@ -1825,13 +1829,26 @@ export function createBiliClient({
               const subJson = await subResp.json().catch(() => null);
               const bodyArr = Array.isArray(subJson?.body) ? subJson.body : [];
               if (bodyArr.length > 0) {
-                const limitLines = Math.min(400, Math.max(10, Number(maxSubtitleLines) || 120));
+                const rawOffset = Number(subtitleOffset);
+                let startIdx = Number.isFinite(rawOffset) && rawOffset > 0 ? Math.trunc(rawOffset) : 0;
+                const hasStartSec = subtitleStartSec !== null && subtitleStartSec !== undefined && subtitleStartSec !== '' && Number.isFinite(Number(subtitleStartSec));
+                if (hasStartSec && startIdx === 0) {
+                  const targetSec = Math.max(0, Number(subtitleStartSec));
+                  const foundIdx = bodyArr.findIndex((item) => Number(item?.from ?? 0) >= targetSec);
+                  startIdx = foundIdx >= 0 ? foundIdx : bodyArr.length;
+                }
+                startIdx = Math.min(bodyArr.length, Math.max(0, startIdx));
+                const sliced = bodyArr.slice(startIdx, startIdx + subLimit);
+                const nextOffset = startIdx + sliced.length < bodyArr.length ? startIdx + sliced.length : null;
                 summary.subtitle = {
                   lan: String(picked.lan || ''),
                   lanDoc: String(picked.lan_doc || ''),
                   totalLines: bodyArr.length,
-                  truncated: bodyArr.length > limitLines,
-                  lines: bodyArr.slice(0, limitLines).map((item) => `[${formatSec(item.from)}] ${String(item.content ?? '').trim()}`),
+                  offset: startIdx,
+                  returnedLines: sliced.length,
+                  nextOffset,
+                  truncated: nextOffset !== null,
+                  lines: sliced.map((item) => `[${formatSec(item.from)}] ${String(item.content ?? '').trim()}`),
                 };
               }
             }
@@ -1840,9 +1857,11 @@ export function createBiliClient({
       } catch {}
     }
 
-    if (includeComments && aid) {
+    const commentsRaw = Number(maxComments);
+    const commentsLimit = Number.isFinite(commentsRaw) ? Math.min(30, Math.max(0, Math.trunc(commentsRaw))) : 10;
+    if (includeComments && commentsLimit > 0 && aid) {
       try {
-        const ps = Math.min(30, Math.max(1, Number(maxComments) || 10));
+        const ps = commentsLimit;
         const repRes = await apiGetJson(`${API_ORIGIN}/x/v2/reply?type=1&oid=${encodeURIComponent(aid)}&sort=2&ps=${ps}&pn=1`, {
           cred,
           referer,
