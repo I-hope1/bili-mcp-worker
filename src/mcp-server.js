@@ -90,7 +90,17 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         required: ['target'],
       },
       handler: async ({ target, visual = 'auto', gridSheetStart = 1, gridSheetCount = 1, includeAudio = true, maxSubtitleLines = 80, subtitleOffset = 0, subtitleStartSec = null, maxComments = 10, maxDanmaku = 30 }) =>
-        bili.readVideo(target, { visual, gridSheetStart, gridSheetCount, includeAudio, maxSubtitleLines, subtitleOffset, subtitleStartSec, maxComments, maxDanmaku }),
+        bili.readVideo(target, {
+          visual: visual ?? 'auto',
+          gridSheetStart: gridSheetStart ?? 1,
+          gridSheetCount: gridSheetCount ?? 1,
+          includeAudio: includeAudio ?? true,
+          maxSubtitleLines: maxSubtitleLines ?? 80,
+          subtitleOffset: subtitleOffset ?? 0,
+          subtitleStartSec,
+          maxComments: maxComments ?? 10,
+          maxDanmaku: maxDanmaku ?? 30,
+        }),
     },
     {
       name: 'bili_get_danmaku',

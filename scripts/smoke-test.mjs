@@ -1128,6 +1128,12 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(p3.subtitle.returnedLines, 3);
   assert.equal(p3.subtitle.nextOffset, 103);
   assert.ok(p3.subtitle.lines[0].includes('字幕第101行'));
+
+  // 5) null / empty string must fall back to default (not coerce via Number(null) === 0)
+  const pNull = await bili.readVideo('BV11R3G6VEtu', {
+    visual: 'none', includeAudio: false, maxDanmaku: 0, maxComments: null, maxSubtitleLines: null,
+  });
+  assert.equal(pNull.subtitle.returnedLines, 120, 'null maxSubtitleLines must use default 120, not 0');
 }
 
 console.log('✅ All smoke tests passed!');

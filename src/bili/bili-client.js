@@ -1712,6 +1712,13 @@ export function createBiliClient({
     };
   }
 
+  function parseBoundedInt(val, defaultVal, min, max) {
+    if (val === null || val === undefined || val === '') return defaultVal;
+    const n = Number(val);
+    if (!Number.isFinite(n)) return defaultVal;
+    return Math.min(max, Math.max(min, Math.trunc(n)));
+  }
+
   async function readVideo(rawInput, {
     page = 0,
     includeSubtitles = true,
@@ -1794,8 +1801,7 @@ export function createBiliClient({
       comments: [],
     };
 
-    const subLimitRaw = Number(maxSubtitleLines);
-    const subLimit = Number.isFinite(subLimitRaw) ? Math.min(1000, Math.max(0, Math.trunc(subLimitRaw))) : 120;
+    const subLimit = parseBoundedInt(maxSubtitleLines, 120, 0, 1000);
     if (includeSubtitles && subLimit > 0 && cid && wbiImg) {
       try {
         const pUrl = `${API_ORIGIN}/x/player/wbi/v2?${signWbi({ bvid, cid }, wbiImg, now())}`;
@@ -1857,8 +1863,7 @@ export function createBiliClient({
       } catch {}
     }
 
-    const commentsRaw = Number(maxComments);
-    const commentsLimit = Number.isFinite(commentsRaw) ? Math.min(30, Math.max(0, Math.trunc(commentsRaw))) : 10;
+    const commentsLimit = parseBoundedInt(maxComments, 10, 0, 30);
     if (includeComments && commentsLimit > 0 && aid) {
       try {
         const ps = commentsLimit;
@@ -1899,7 +1904,7 @@ export function createBiliClient({
       } catch {}
     }
 
-    const dmCap = Math.min(80, Math.max(0, Math.trunc(Number(maxDanmaku) || 0)));
+    const dmCap = parseBoundedInt(maxDanmaku, 30, 0, 80);
     if (includeDanmaku && dmCap > 0 && cid) {
       try {
         const rawDm = await fetchRawDanmakuByCid(cid, { cred, referer });
