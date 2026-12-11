@@ -1374,7 +1374,7 @@ export function createBiliClient({
                 ...(allTimestamps.length > 0 ? { totalFrames: allTimestamps.length } : {}),
                 sheets: sheetsSummary,
               },
-              note: `视频关键帧雪碧图（每格 ${cellW}×${cellH}，每张最多 ${cols}×${rows}，按时间从左到右、从上到下排列；第 r 行第 c 格对应 timestampsSec[(r-1)*${cols}+(c-1)] 秒；共 ${gridUrls.length} 张，可用 gridSheetStart/gridSheetCount 翻页或用 bili_crop_video_frame 局部放大）`,
+              note: `视频关键帧雪碧图（每格 ${cellW}×${cellH}，每张最多 ${cols}×${rows}，按时间从左到右、从上到下排列；第 r 行第 c 格对应 timestampsSec[(r-1)*${cols}+(c-1)] 秒；共 ${gridUrls.length} 张，可用 gridSheetStart/gridSheetCount 翻页；如需看清细节，可优先利用本地工具按每格 ${cellW}×${cellH} 像素裁剪放大，无本地裁剪能力时可调用 bili_crop_video_frame 服务端裁剪）`,
             };
           }
         }
@@ -2270,7 +2270,7 @@ export function createBiliClient({
       cropBox,
       frames,
       sheetUrl,
-      note: '当前部署环境未启用服务端任意区域裁剪（Cloudflare Workers 需配置 [images] binding = "IMAGES"，或使用带 FFmpeg 的 Cloud Run），已回退返回雪碧图与目标区域精确坐标 cropBox',
+      note: '当前部署环境未启用服务端任意区域裁剪（Cloudflare Workers 需配置 [images] binding = "IMAGES"，或使用带 FFmpeg 的 Cloud Run），已回退返回雪碧图与目标区域精确坐标 cropBox，可直接利用本地工具按 cropBox（left/top/width/height）裁剪放大',
       visual: {
         mode: 'grid_fallback',
         mimeType: fallbackMime,
