@@ -1,4 +1,5 @@
 import { saveMemory, searchMemories, deleteMemory } from './memory-d1.js';
+import { formatMcpToolOutput } from './mcp-format.js';
 
 function parseAllowMids(env) {
   const raw = String(env.BILI_ALLOW_MIDS || '');
@@ -519,7 +520,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
             imageAttachments = attachments;
           }
         }
-        content.push({ type: 'text', text: JSON.stringify(sanitizedOut, null, 2) });
+        content.push({ type: 'text', text: formatMcpToolOutput(name, sanitizedOut) });
         for (const att of imageAttachments) {
           content.push(att);
         }

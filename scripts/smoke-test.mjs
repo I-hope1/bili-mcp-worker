@@ -141,7 +141,7 @@ const callRes = await worker.fetch(
 );
 assert.equal(callRes.status, 200);
 const callText = await callRes.text();
-assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${callText}`);
+assert.ok(callText.includes('账号:') && callText.includes('配额'), `Unexpected bili_status response: ${callText}`);
 
 // 7. Proxy fetch: read uses BILI_READ_PROXY_URL + BILI_READ_PROXY_TOKEN, falls back to home proxy on 412, writes always go to home proxy
 {
@@ -373,7 +373,7 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
     });
     assert.equal(searchRes.status, 200);
     const searchJson = await searchRes.json();
-    assert.ok(searchJson.result.content[0].text.includes('"count": 1'));
+    assert.ok(searchJson.result.content[0].text.includes('共1条') && searchJson.result.content[0].text.includes('Cloud Run MCP 记忆写入测试'));
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
@@ -680,15 +680,13 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(body2.result.content[2].type, 'image');
   assert.notEqual(body2.result.content[1].data, body2.result.content[2].data);
 
-  const meta2 = JSON.parse(body2.result.content[0].text);
-  assert.equal(meta2.visual.base64, undefined, 'base64 must be stripped from JSON text');
-  assert.deepEqual(meta2.visual.gridInfo.returnedSheets, [1, 2]);
-  assert.equal(meta2.visual.gridInfo.totalFrames, 7);
-  assert.deepEqual(meta2.visual.images[0].timestampsSec, [0, 5, 10, 15]);
-  assert.deepEqual(meta2.visual.images[1].timestampsSec, [20, 25, 30]);
-  assert.equal(meta2.visual.images[0].range, '00:00-00:15');
-  assert.equal(meta2.visual.images[1].range, '00:20-00:30');
-  assert.equal(meta2.visual.images[0].base64, undefined);
+  const text2 = body2.result.content[0].text;
+  assert.ok(!text2.includes('base64'), 'base64 must not leak into compact text');
+  assert.ok(text2.includes('分片1,2/2'), 'must list returned sheets 1,2');
+  assert.ok(text2.includes('共7帧'), 'must include total frames');
+  assert.ok(text2.includes('ts:0,5,10,15'), 'sheet 1 timestamps must be compactly merged');
+  assert.ok(text2.includes('ts:20,25,30'), 'sheet 2 timestamps must be compactly merged');
+  assert.ok(text2.includes('00:00-00:15') && text2.includes('00:20-00:30'));
 
   // Request only sheet 2
   const resSheet2 = await mcp(new Request('https://example.com/mcp', {
@@ -706,9 +704,9 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   }));
   const bodySheet2 = await resSheet2.json();
   assert.equal(bodySheet2.result.content.length, 2);
-  const metaSheet2 = JSON.parse(bodySheet2.result.content[0].text);
-  assert.deepEqual(metaSheet2.visual.gridInfo.returnedSheets, [2]);
-  assert.deepEqual(metaSheet2.visual.images[0].timestampsSec, [20, 25, 30]);
+  const textSheet2 = bodySheet2.result.content[0].text;
+  assert.ok(textSheet2.includes('分片2/2'));
+  assert.ok(textSheet2.includes('ts:20,25,30'));
 }
 
 // 15. Video & comment like quota isolation + date regression guard on merge-on-flush
