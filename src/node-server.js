@@ -5,10 +5,63 @@
  */
 
 import http from 'node:http';
+import { spawn } from 'node:child_process';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import worker from './worker.js';
 import { createFirestoreStores, createInMemoryStores } from './firestore-adapter.js';
+
+function createNodeFfmpegCropper() {
+  return async function cropWithFfmpeg({ bytes, left, top, width, height }) {
+    return new Promise((resolve) => {
+      const child = spawn(
+        'ffmpeg',
+        [
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-i',
+          'pipe:0',
+          '-vf',
+          `crop=${width}:${height}:${left}:${top}`,
+          '-frames:v',
+          '1',
+          '-f',
+          'image2pipe',
+          '-vcodec',
+          'mjpeg',
+          '-q:v',
+          '3',
+          'pipe:1',
+        ],
+        { stdio: ['pipe', 'pipe', 'ignore'] },
+      );
+      const chunks = [];
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        done(null);
+      }, 15_000);
+      child.stdout.on('data', (c) => chunks.push(c));
+      child.on('error', () => done(null));
+      child.on('close', (code) => {
+        if (code === 0 && chunks.length > 0) {
+          done({ buffer: Buffer.concat(chunks), contentType: 'image/jpeg', transformedBy: 'node-ffmpeg' });
+        } else {
+          done(null);
+        }
+      });
+      child.stdin.on('error', () => {});
+      child.stdin.end(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
+    });
+  };
+}
 
 function buildExternalUrl(req) {
   const protoHeader = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
@@ -28,6 +81,7 @@ export function createNodeServer({ env = process.env, stores = null, maxBodyByte
     ...env,
     BILI_KV: resolvedStores.kv,
     BILI_DB: resolvedStores.db,
+    __NODE_IMAGE_CROP: createNodeFfmpegCropper(),
   };
 
   return http.createServer(async (req, res) => {

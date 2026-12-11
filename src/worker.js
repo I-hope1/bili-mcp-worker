@@ -3,6 +3,7 @@ import { createKvBackedStateStore } from './kv-store.js';
 import { createBiliMcpHandler } from './mcp-server.js';
 import { renderLoginPage } from './login-page.js';
 import { createBiliFetch, createAudioTranscoder } from './proxy-fetch.js';
+import { createImageCropper } from './image-crop.js';
 import { buildWwwAuthenticateHeader, handleOAuthRequest, verifyOAuthAccessToken } from './oauth.js';
 
 function jsonResponse(data, status = 200) {
@@ -86,7 +87,11 @@ export default {
       }
 
       const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
-      const bili = createBiliClient({ storage: store, fetchImpl: createBiliFetch(env) });
+      const bili = createBiliClient({
+        storage: store,
+        fetchImpl: createBiliFetch(env),
+        cropImageImpl: createImageCropper(env, { siteOrigin: url.origin }),
+      });
 
       try {
         if (path === '/api/status' && request.method === 'GET') {
@@ -169,7 +174,11 @@ export default {
       }
 
       const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
-      const bili = createBiliClient({ storage: store, fetchImpl: createBiliFetch(env) });
+      const bili = createBiliClient({
+        storage: store,
+        fetchImpl: createBiliFetch(env),
+        cropImageImpl: createImageCropper(env, { siteOrigin: url.origin }),
+      });
       const signAudioUrl = async ({ bvid, cid }) => {
         const signingSecret = String(env.MCP_AUTH_TOKEN || '').trim();
         if (!signingSecret) return '';

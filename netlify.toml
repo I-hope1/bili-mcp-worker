@@ -3,6 +3,9 @@
   publish = "netlify/public"
   edge_functions = "netlify/edge-functions"
 
+[images]
+  remote_images = ["https://.*\\.hdslb\\.com/.*"]
+
 [template.environment]
   MCP_AUTH_TOKEN = "必填：自定义高强度鉴权密钥（建议 32 位以上随机字符串），用于 /login 与 Gemini App OAuth 授权"
   BILI_OWNER_MID = "可选：你的 B 站主号 UID（留空则不设默认私信白名单）"

@@ -16,6 +16,7 @@ export default async function handler(request) {
     ...rawEnv,
     BILI_KV: kv,
     BILI_DB: db,
+    __NETLIFY_IMAGE_CDN: '1',
   };
 
   return worker.fetch(request, env);
@@ -23,4 +24,5 @@ export default async function handler(request) {
 
 export const config = {
   path: '/*',
+  excludedPath: ['/.netlify/*'],
 };

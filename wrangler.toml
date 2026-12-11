@@ -19,6 +19,10 @@ binding = "BILI_DB"
 database_name = "bili-memory-db"
 database_id = "<YOUR_BILI_D1_DATABASE_ID>"
 
+# 4. 可选：启用 Cloudflare Images 绑定（每月 5,000 次免费转换），支持雪碧图自动去黑边与服务端精准局部裁剪
+# [images]
+# binding = "IMAGES"
+
 [vars]
 # 可选：允许私信的白名单 UID（逗号分隔），以及主人 UID
 BILI_OWNER_MID = ""

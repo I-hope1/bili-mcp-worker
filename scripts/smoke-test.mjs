@@ -1136,4 +1136,131 @@ assert.ok(callText.includes('loggedIn'), `Unexpected bili_status response: ${cal
   assert.equal(pNull.subtitle.returnedLines, 120, 'null maxSubtitleLines must use default 120, not 0');
 }
 
+// 22. Server-side spritesheet black-bar trimming & precision frame cropping (CF env.IMAGES + Netlify Image CDN)
+{
+  const { createImageCropper } = await import('../src/image-crop.js');
+  const kv = makeMockKv();
+  const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+
+  // 15 frames on a 10x10 sheet (480x270 each => 4800x2700 full, 2 rows used => 4800x540 trimmed)
+  const index15 = [0, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70];
+  const baseFetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({ code: 0, data: { isLogin: false } }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/view')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          bvid: 'BV11R3G6VEtu',
+          aid: 111,
+          cid: 222,
+          title: '雪碧图裁剪测试',
+          duration: 75,
+          owner: { mid: 1, name: 'TestUP' },
+          stat: { view: 100, like: 10, coin: 2, favorite: 3, reply: 4, danmaku: 5 },
+          pages: [{ cid: 222, part: 'P1', duration: 75 }],
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/player/videoshot')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          img_x_len: 10,
+          img_y_len: 10,
+          img_x_size: 480,
+          img_y_size: 270,
+          image: ['//bimp.hdslb.com/videoshot/test-0001.jpg'],
+          index: index15,
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('bimp.hdslb.com/videoshot/test-0001.jpg')) {
+      return new Response(new Uint8Array([0xff, 0xd8, 0xaa, 0xbb]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  // A) Cloudflare env.IMAGES binding: supports both top-trim and arbitrary regional crop
+  const seenTrims = [];
+  const mockCfImages = {
+    input(_stream) {
+      let lastTransform = null;
+      return {
+        transform(opts) {
+          lastTransform = opts;
+          seenTrims.push(opts.trim);
+          return this;
+        },
+        async output({ format }) {
+          return {
+            response() {
+              const marker = lastTransform?.trim?.top > 0 ? 0xcc : 0xdd;
+              return new Response(new Uint8Array([0xff, 0xd8, marker]), {
+                status: 200,
+                headers: { 'content-type': format || 'image/jpeg' },
+              });
+            },
+          };
+        },
+      };
+    },
+  };
+  const cfBili = createBiliClient({
+    storage: store,
+    fetchImpl: baseFetch,
+    cropImageImpl: createImageCropper({ IMAGES: mockCfImages }),
+    throttleGapMs: 0,
+  });
+
+  const rvCf = await cfBili.readVideo('BV11R3G6VEtu', { visual: 'grid', includeAudio: false, maxComments: 0, maxDanmaku: 0, maxSubtitleLines: 0 });
+  assert.equal(rvCf.visual.images[0].trimmedBlackBars.rowsKept, 2);
+  assert.equal(rvCf.visual.images[0].trimmedBlackBars.height, 540);
+  assert.equal(rvCf.visual.images[0].trimmedBlackBars.transformedBy, 'cloudflare-images');
+  assert.deepEqual(seenTrims[0], { top: 0, right: 0, bottom: 2160, left: 0 });
+
+  // Crop 2x2 around timeSec=52 (closest is 50s -> frame index 10 -> row 2, col 1)
+  const cropCf = await cfBili.cropVideoFrame('BV11R3G6VEtu', { timeSec: 52, spanCols: 2, spanRows: 2 });
+  assert.equal(cropCf.ok, true);
+  assert.equal(cropCf.cropped, true);
+  assert.equal(cropCf.transformedBy, 'cloudflare-images');
+  assert.equal(cropCf.matchedTimeSec, 50);
+  assert.equal(cropCf.cropBox.row, 2);
+  assert.equal(cropCf.cropBox.col, 1);
+  assert.equal(cropCf.cropBox.width, 960);
+  assert.equal(cropCf.cropBox.height, 540);
+  assert.deepEqual(seenTrims[1], { top: 270, right: 3840, bottom: 1890, left: 0 });
+  assert.equal(cropCf.frames.length, 4);
+
+  // B) Netlify Image CDN: supports top-trim, gracefully falls back on arbitrary regional crop
+  const netlifyCdnCalls = [];
+  const netlifyCdnFetch = async (url) => {
+    netlifyCdnCalls.push(String(url));
+    return new Response(new Uint8Array([0xff, 0xd8, 0xee]), { status: 200, headers: { 'content-type': 'image/jpeg' } });
+  };
+  const nfBili = createBiliClient({
+    storage: store,
+    fetchImpl: baseFetch,
+    cropImageImpl: createImageCropper(
+      { __NETLIFY_IMAGE_CDN: '1' },
+      { siteOrigin: 'https://demo.netlify.app', baseFetch: netlifyCdnFetch },
+    ),
+    throttleGapMs: 0,
+  });
+
+  const rvNf = await nfBili.readVideo('BV11R3G6VEtu', { visual: 'grid', includeAudio: false, maxComments: 0, maxDanmaku: 0, maxSubtitleLines: 0 });
+  assert.equal(rvNf.visual.images[0].trimmedBlackBars.transformedBy, 'netlify-image-cdn');
+  assert.ok(netlifyCdnCalls[0].includes('/.netlify/images?') && netlifyCdnCalls[0].includes('fit=cover') && netlifyCdnCalls[0].includes('position=top') && netlifyCdnCalls[0].includes('h=540'));
+
+  const cropNf = await nfBili.cropVideoFrame('BV11R3G6VEtu', { timeSec: 52, spanCols: 2, spanRows: 2 });
+  assert.equal(cropNf.ok, true);
+  assert.equal(cropNf.cropped, false);
+  assert.equal(cropNf.fallback, 'full_sheet');
+  assert.equal(cropNf.trimmedBlackBarsBy, 'netlify-image-cdn');
+  assert.equal(cropNf.cropBox.left, 0);
+  assert.equal(cropNf.cropBox.top, 270);
+}
+
 console.log('✅ All smoke tests passed!');

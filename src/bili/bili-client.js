@@ -457,6 +457,7 @@ export function createBiliClient({
   fetchImpl = globalThis.fetch,
   directFetchImpl = globalThis.fetch,
   transcodeAudioImpl = null,
+  cropImageImpl = null,
   now = () => Date.now(),
   throttleGapMs = THROTTLE_GAP_MS,
 } = {}) {
@@ -1250,6 +1251,7 @@ export function createBiliClient({
     mode = 'cover',
     gridSheetStart = 1,
     gridSheetCount = 1,
+    trimBlackBars = true,
   }) {
     const normCoverUrl = coverUrl ? (String(coverUrl).startsWith('//') ? `https:${coverUrl}` : String(coverUrl).replace(/^http:\/\//i, 'https://')) : '';
     if (mode === 'grid' && bvid) {
@@ -1270,6 +1272,10 @@ export function createBiliClient({
         if (gridUrls.length > 0) {
           const cols = Math.max(1, Number(j.data.img_x_len || 10));
           const rows = Math.max(1, Number(j.data.img_y_len || 10));
+          const cellW = Math.max(1, Number(j.data.img_x_size || 480));
+          const cellH = Math.max(1, Number(j.data.img_y_size || 270));
+          const srcW = cols * cellW;
+          const srcH = rows * cellH;
           const cellsPerSheet = cols * rows;
           const allTimestamps = normalizeVideoshotIndex(j?.data?.index);
           const sheetsSummary = gridUrls.map((_, idx) => {
@@ -1293,15 +1299,48 @@ export function createBiliClient({
               maxBytes: 3 * 1024 * 1024,
             });
             if (gridBuf.length > 0) {
-              const mime = contentType.includes('png') ? 'image/png' : contentType.includes('webp') ? 'image/webp' : 'image/jpeg';
+              let finalBuf = gridBuf;
+              let finalMime = contentType.includes('png') ? 'image/png' : contentType.includes('webp') ? 'image/webp' : 'image/jpeg';
               const tsSlice = allTimestamps.slice(idx * cellsPerSheet, (idx + 1) * cellsPerSheet);
               const startSec = tsSlice.length > 0 ? tsSlice[0] : null;
               const endSec = tsSlice.length > 0 ? tsSlice[tsSlice.length - 1] : null;
+              const usedRows = tsSlice.length > 0 ? Math.min(rows, Math.ceil(tsSlice.length / cols)) : rows;
+              let trimmedMeta = null;
+
+              if (trimBlackBars && typeof cropImageImpl === 'function' && usedRows > 0 && usedRows < rows) {
+                try {
+                  const targetH = usedRows * cellH;
+                  const cropped = await cropImageImpl({
+                    imageUrl: sheetUrl,
+                    bytes: finalBuf,
+                    left: 0,
+                    top: 0,
+                    width: srcW,
+                    height: targetH,
+                    srcWidth: srcW,
+                    srcHeight: srcH,
+                    format: 'image/jpeg',
+                    quality: 85,
+                  });
+                  if (cropped?.buffer && cropped.buffer.length > 0) {
+                    finalBuf = cropped.buffer;
+                    finalMime = cropped.contentType || finalMime;
+                    trimmedMeta = {
+                      rowsKept: usedRows,
+                      width: srcW,
+                      height: targetH,
+                      transformedBy: cropped.transformedBy || 'server',
+                    };
+                  }
+                } catch {}
+              }
+
               images.push({
                 sheet: idx + 1,
-                mimeType: mime,
-                bytes: gridBuf.length,
-                base64: gridBuf.toString('base64'),
+                mimeType: finalMime,
+                bytes: finalBuf.length,
+                base64: finalBuf.toString('base64'),
+                ...(trimmedMeta ? { trimmedBlackBars: trimmedMeta } : {}),
                 ...(tsSlice.length > 0
                   ? {
                       frames: tsSlice.length,
@@ -1328,12 +1367,14 @@ export function createBiliClient({
               gridInfo: {
                 cols,
                 rows,
+                cellWidth: cellW,
+                cellHeight: cellH,
                 totalSheets: gridUrls.length,
                 returnedSheets: images.map((item) => item.sheet),
                 ...(allTimestamps.length > 0 ? { totalFrames: allTimestamps.length } : {}),
                 sheets: sheetsSummary,
               },
-              note: `视频关键帧雪碧图（每张 ${cols}×${rows}，按时间从左到右、从上到下排列；第 r 行第 c 格（从 1 开始）对应对应分片 timestampsSec[(r-1)*${cols}+(c-1)] 秒；共 ${gridUrls.length} 张，可用 gridSheetStart / gridSheetCount 查看其他或更多分片）`,
+              note: `视频关键帧雪碧图（每格 ${cellW}×${cellH}，每张最多 ${cols}×${rows}，按时间从左到右、从上到下排列；第 r 行第 c 格对应 timestampsSec[(r-1)*${cols}+(c-1)] 秒；共 ${gridUrls.length} 张，可用 gridSheetStart/gridSheetCount 翻页或用 bili_crop_video_frame 局部放大）`,
             };
           }
         }
@@ -1728,6 +1769,7 @@ export function createBiliClient({
     visual = 'none',
     gridSheetStart = 1,
     gridSheetCount = 1,
+    trimBlackBars = true,
     maxSubtitleLines = 120,
     subtitleOffset = 0,
     subtitleStartSec = null,
@@ -1927,6 +1969,7 @@ export function createBiliClient({
         mode: 'grid',
         gridSheetStart,
         gridSheetCount,
+        trimBlackBars,
       });
     } else if (normVisual === 'cover') {
       summary.visual = await buildVideoVisual({
@@ -2029,6 +2072,211 @@ export function createBiliClient({
       total,
       ...(res.data.root ? { rootComment: mapItem(res.data.root) } : {}),
       items: list.slice(0, ps).map(mapItem),
+    };
+  }
+
+  async function cropVideoFrame(rawTarget, {
+    timeSec = null,
+    sheet = null,
+    row = null,
+    col = null,
+    spanCols = 1,
+    spanRows = 1,
+    page = 1,
+  } = {}) {
+    const v = await readVideo(rawTarget, {
+      page: parseBoundedInt(page, 1, 1, 500),
+      includeSubtitles: false,
+      includeComments: false,
+      includeDanmaku: false,
+      includeAudio: false,
+      visual: 'none',
+    });
+    const bvid = v.bvid;
+    const cid = v.cid;
+    if (!bvid) throw new Error('未能解析到视频 BV 号');
+    const cred = loadStoredCred();
+    const referer = `https://www.bilibili.com/video/${bvid}/`;
+    const qs = new URLSearchParams({ bvid: String(bvid), index: '1' });
+    if (cid) qs.set('cid', String(cid));
+    await throttle();
+    const res = await fetchImpl(`${API_ORIGIN}/x/player/videoshot?${qs.toString()}`, {
+      headers: await buildHeaders(cred, referer),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const j = await readResponseExactJson(res).catch(() => ({}));
+    const rawSheets = j?.code === 0 && Array.isArray(j?.data?.image) ? j.data.image : [];
+    const gridUrls = rawSheets
+      .map((u) => String(u || '').trim())
+      .filter(Boolean)
+      .map((u) => (u.startsWith('//') ? `https:${u}` : u.replace(/^http:\/\//i, 'https://')));
+    if (gridUrls.length === 0) {
+      throw new Error('该视频暂无关键帧雪碧图');
+    }
+
+    const cols = Math.max(1, Number(j.data.img_x_len || 10));
+    const rows = Math.max(1, Number(j.data.img_y_len || 10));
+    const cellW = Math.max(1, Number(j.data.img_x_size || 480));
+    const cellH = Math.max(1, Number(j.data.img_y_size || 270));
+    const srcW = cols * cellW;
+    const srcH = rows * cellH;
+    const cellsPerSheet = cols * rows;
+    const allTimestamps = normalizeVideoshotIndex(j?.data?.index);
+
+    const sCols = parseBoundedInt(spanCols, 1, 1, Math.min(4, cols));
+    const sRows = parseBoundedInt(spanRows, 1, 1, Math.min(4, rows));
+
+    let sheetIdx = 0;
+    let targetRow = 1;
+    let targetCol = 1;
+    let matchedTimeSec = null;
+
+    const hasTime = timeSec !== null && timeSec !== undefined && timeSec !== '' && Number.isFinite(Number(timeSec));
+    if (hasTime && allTimestamps.length > 0) {
+      const want = Math.max(0, Number(timeSec));
+      let bestIdx = 0;
+      let bestDiff = Math.abs(allTimestamps[0] - want);
+      for (let i = 1; i < allTimestamps.length; i += 1) {
+        const diff = Math.abs(allTimestamps[i] - want);
+        if (diff < bestDiff) {
+          bestDiff = diff;
+          bestIdx = i;
+        }
+      }
+      sheetIdx = Math.min(gridUrls.length - 1, Math.floor(bestIdx / cellsPerSheet));
+      const localIdx = bestIdx % cellsPerSheet;
+      targetRow = Math.floor(localIdx / cols) + 1;
+      targetCol = (localIdx % cols) + 1;
+      matchedTimeSec = allTimestamps[bestIdx];
+    } else {
+      sheetIdx = parseBoundedInt(sheet, 1, 1, gridUrls.length) - 1;
+      targetRow = parseBoundedInt(row, 1, 1, rows);
+      targetCol = parseBoundedInt(col, 1, 1, cols);
+    }
+
+    const startCol = Math.max(1, Math.min(cols - sCols + 1, targetCol));
+    const startRow = Math.max(1, Math.min(rows - sRows + 1, targetRow));
+    const left = (startCol - 1) * cellW;
+    const top = (startRow - 1) * cellH;
+    const width = sCols * cellW;
+    const height = sRows * cellH;
+
+    const tsSlice = allTimestamps.slice(sheetIdx * cellsPerSheet, (sheetIdx + 1) * cellsPerSheet);
+    const frames = [];
+    for (let r = startRow; r < startRow + sRows; r += 1) {
+      for (let c = startCol; c < startCol + sCols; c += 1) {
+        const idxInSheet = (r - 1) * cols + (c - 1);
+        const sec = idxInSheet < tsSlice.length ? tsSlice[idxInSheet] : null;
+        frames.push({
+          row: r,
+          col: c,
+          ...(sec !== null ? { timeSec: sec, time: formatSecLabel(sec) } : {}),
+        });
+      }
+    }
+
+    const sheetUrl = gridUrls[sheetIdx];
+    const { buffer: sheetBuf, contentType } = await fetchSafeBiliBytes(sheetUrl, {
+      referer,
+      maxBytes: 3 * 1024 * 1024,
+    });
+    if (sheetBuf.length === 0) {
+      throw new Error('雪碧图下载失败');
+    }
+
+    const cropBox = {
+      sheet: sheetIdx + 1,
+      row: startRow,
+      col: startCol,
+      spanRows: sRows,
+      spanCols: sCols,
+      left,
+      top,
+      width,
+      height,
+      srcWidth: srcW,
+      srcHeight: srcH,
+    };
+
+    if (typeof cropImageImpl === 'function') {
+      const cropped = await cropImageImpl({
+        imageUrl: sheetUrl,
+        bytes: sheetBuf,
+        left,
+        top,
+        width,
+        height,
+        srcWidth: srcW,
+        srcHeight: srcH,
+        format: 'image/jpeg',
+        quality: 88,
+      });
+      if (cropped?.buffer && cropped.buffer.length > 0) {
+        return {
+          ok: true,
+          bvid,
+          cid,
+          title: v.title,
+          cropped: true,
+          transformedBy: cropped.transformedBy || 'server',
+          ...(matchedTimeSec !== null ? { matchedTimeSec, matchedTime: formatSecLabel(matchedTimeSec) } : {}),
+          cropBox,
+          frames,
+          visual: {
+            mode: 'crop',
+            mimeType: cropped.contentType || 'image/jpeg',
+            bytes: cropped.buffer.length,
+            base64: cropped.buffer.toString('base64'),
+          },
+        };
+      }
+    }
+
+    // Fallback when arbitrary crop isn't supported (e.g., Netlify Image CDN or CF quota exceeded):
+    // Still attempt bottom black-bar top-trim if available, and return full sheet + exact cropBox coordinates.
+    let fallbackBuf = sheetBuf;
+    let fallbackMime = contentType.includes('png') ? 'image/png' : contentType.includes('webp') ? 'image/webp' : 'image/jpeg';
+    let trimmedBy = '';
+    const usedRows = tsSlice.length > 0 ? Math.min(rows, Math.ceil(tsSlice.length / cols)) : rows;
+    if (typeof cropImageImpl === 'function' && usedRows > 0 && usedRows < rows) {
+      const trimmed = await cropImageImpl({
+        imageUrl: sheetUrl,
+        bytes: sheetBuf,
+        left: 0,
+        top: 0,
+        width: srcW,
+        height: usedRows * cellH,
+        srcWidth: srcW,
+        srcHeight: srcH,
+        format: 'image/jpeg',
+        quality: 85,
+      });
+      if (trimmed?.buffer && trimmed.buffer.length > 0) {
+        fallbackBuf = trimmed.buffer;
+        fallbackMime = trimmed.contentType || fallbackMime;
+        trimmedBy = trimmed.transformedBy || '';
+      }
+    }
+
+    return {
+      ok: true,
+      bvid,
+      cid,
+      title: v.title,
+      cropped: false,
+      fallback: 'full_sheet',
+      ...(trimmedBy ? { trimmedBlackBarsBy: trimmedBy } : {}),
+      ...(matchedTimeSec !== null ? { matchedTimeSec, matchedTime: formatSecLabel(matchedTimeSec) } : {}),
+      cropBox,
+      frames,
+      sheetUrl,
+      note: '当前部署环境未启用服务端任意区域裁剪（Cloudflare Workers 需配置 [images] binding = "IMAGES"，或使用带 FFmpeg 的 Cloud Run），已回退返回雪碧图与目标区域精确坐标 cropBox',
+      visual: {
+        mode: 'grid_fallback',
+        mimeType: fallbackMime,
+        bytes: fallbackBuf.length,
+        base64: fallbackBuf.toString('base64'),
+      },
     };
   }
 
@@ -3193,6 +3441,7 @@ export function createBiliClient({
     getUserVideos,
     checkRelation,
     readVideo,
+    cropVideoFrame,
     getCommentReplies,
     getDanmaku,
     fetchAudioStream,
