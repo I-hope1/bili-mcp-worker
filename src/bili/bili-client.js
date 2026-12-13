@@ -1498,17 +1498,27 @@ export function createBiliClient({
   }
 
   function canonicalizeDanmakuText(raw) {
-    const nfkc = String(raw || '').normalize('NFKC').toLowerCase().trim();
+    let nfkc = String(raw || '').normalize('NFKC').toLowerCase().trim();
+    if (!nfkc) return '';
+    // Drop parenthetical annotations: `▬▬◙▆▅(前方高能)` and `▬▬◙▆▅` are the same meme.
+    nfkc = nfkc.replace(/\([^)]*\)/g, '').replace(/（[^）]*）/g, '').trim();
     if (!nfkc) return '';
     const stripped = nfkc
       .replace(/[\s!?,.;:~`'"()\[\]{}<>《》【】「」『』、。，！？；：·…—\-_+*\/\\|]+/g, '')
       .replace(/(.)\1{2,}/gu, '$1$1');
-    if (stripped.length > 0) return stripped;
+    if (stripped.length > 0) {
+      // Pure box-drawing / symbol art (e.g. ▬▬◙▆▅ and its stroke/length variants) carries no
+      // text semantics: fold every such variant into one bucket so they merge instead of
+      // each occupying its own expensive token line.
+      if (!/[\p{L}\p{N}]/u.test(stripped)) return '__art__';
+      return stripped;
+    }
     const sym = nfkc.replace(/\s+/g, '');
     if (/^[?]+$/.test(sym)) return '?';
     if (/^[!]+$/.test(sym)) return '!';
     if (/^[.。…]+$/.test(sym)) return '.';
     if (/^[~～]+$/.test(sym)) return '~';
+    if (!/[\p{L}\p{N}]/u.test(sym)) return '__art__';
     return sym.replace(/(.)\1{2,}/gu, '$1$1');
   }
 
@@ -1544,10 +1554,10 @@ export function createBiliClient({
         freqMap.set(it.canon, { text: it.text, count: 1 });
       }
     }
-    const hotPhrases = [...freqMap.values()]
+    const hotPhraseCandidates = [...freqMap.values()]
       .filter((x) => x.count >= 3)
-      .sort((a, b) => b.count - a.count)
-      .slice(0, topPhrasesLimit);
+      .sort((a, b) => b.count - a.count);
+    const hotPhrases = hotPhraseCandidates.slice(0, topPhrasesLimit);
 
     // 2. High-energy dense 15-second peak windows (with per-window canonical deduplication & folding)
     const bucketSec = 15;
@@ -1654,7 +1664,7 @@ export function createBiliClient({
     return {
       totalFetched: list.length,
       foldedCount: folded.length,
-      ...(hotPhrases.length > 0 ? { hotPhrases } : {}),
+      ...(hotPhrases.length > 0 ? { hotPhrases, hotPhrasesTotal: hotPhraseCandidates.length } : {}),
       ...(peakMoments.length > 0 ? { peakMoments } : {}),
       samples: picked.map((x) => ({
         time: x.time,
@@ -1747,7 +1757,7 @@ export function createBiliClient({
       sampling: normSampling,
       ...(minSec !== null || maxSec !== null ? { timeFilter: { startSec: minSec, endSec: maxSec } } : {}),
       ...(kwLower ? { keyword: String(keyword).trim() } : {}),
-      ...(summary.hotPhrases ? { hotPhrases: summary.hotPhrases } : {}),
+      ...(summary.hotPhrases ? { hotPhrases: summary.hotPhrases, hotPhrasesTotal: summary.hotPhrasesTotal } : {}),
       ...(summary.peakMoments ? { peakMoments: summary.peakMoments } : {}),
       items: summary.samples,
     };
@@ -1775,6 +1785,7 @@ export function createBiliClient({
     subtitleStartSec = null,
     maxComments = 10,
     maxDanmaku = 30,
+    includeTags = true,
   } = {}) {
     const resolvedText = await resolveShortUrlIfNeeded(rawInput);
     const idObj = parseVideoIdentifier(resolvedText);
@@ -1843,6 +1854,24 @@ export function createBiliClient({
       subtitle: null,
       comments: [],
     };
+
+    // Creator-provided tags (free-form text, hence rendered inside the UGC fence). Best-effort:
+    // tags materially help "what is this video about" without spending danmaku token budget.
+    if (includeTags && bvid) {
+      try {
+        const tagRes = await apiGetJson(`${API_ORIGIN}/x/tag/archive/tags?bvid=${encodeURIComponent(bvid)}`, {
+          cred,
+          referer,
+          useCache: true,
+        });
+        if (tagRes?.code === 0 && Array.isArray(tagRes.data)) {
+          summary.tags = tagRes.data
+            .map((t) => String(t?.tag_name || '').trim())
+            .filter(Boolean)
+            .slice(0, 10);
+        }
+      } catch {}
+    }
 
     const subLimit = parseBoundedInt(maxSubtitleLines, 120, 0, 1000);
     if (includeSubtitles && subLimit > 0 && cid && wbiImg) {
@@ -2091,6 +2120,7 @@ export function createBiliClient({
       includeComments: false,
       includeDanmaku: false,
       includeAudio: false,
+      includeTags: false,
       visual: 'none',
     });
     const bvid = v.bvid;
@@ -3093,12 +3123,19 @@ export function createBiliClient({
     }
     const rpid = String(j?.data?.rpid_str ?? j?.data?.rpid ?? '');
     incrementCommentQuota();
+    // Return the post-send quota snapshot so the MCP receipt can show real numbers
+    // instead of falling back to "?/?" placeholders.
+    const quotaAfter = getTodayQuota(dailyLimit, hourlyLimit);
     return {
       ok: true,
       rpid,
       oid: resolvedOid,
       bvid: resolvedBvid,
       url: resolvedBvid && rpid ? `https://www.bilibili.com/video/${resolvedBvid}/#reply${rpid}` : '',
+      commentsUsed: quotaAfter.commentsUsed,
+      commentsLimit: quotaAfter.commentsLimit,
+      commentsHourlyUsed: quotaAfter.commentsHourlyUsed,
+      commentsHourlyLimit: quotaAfter.commentsHourlyLimit,
     };
   }
 

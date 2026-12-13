@@ -1,13 +1,48 @@
 /**
  * Compact LLM-friendly text formatters for MCP `tools/call` responses.
  * - Consistent `[Section]` headers and exact numeric stats (no mixed units).
- * - Wraps third-party user-generated content inside `<untrusted_ugc>...</untrusted_ugc>`
- *   with closing-tag sanitization to mitigate prompt injection.
+ * - Wraps third-party user-generated content inside `<untrusted_ugc>...</untrusted_ugc>`;
+ *   any literal fence tag is stripped and all angle brackets are entity-escaped so user text
+ *   can never close/reopen the fence.
  * - Preserves every ID needed for follow-up tool calls (bvid/aid/cid/rpid/mid/nextOffset/audioUrl).
  */
 
+// Untrusted text must never be able to close/reopen the isolation fence, and every
+// remaining angle bracket is entity-escaped as defense in depth (so even a client
+// that HTML-decodes the payload cannot reconstruct a tag).
 function sanitizeUgc(text) {
-  return String(text ?? '').replace(/<\/\s*untrusted_ugc\s*>/gi, '<\\/untrusted_ugc>');
+  return String(text ?? '')
+    .replace(/<\/?\s*untrusted_ugc\s*>/gi, '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+// Aggregated meme/character-art text is display-only: cap it so one long copypasta
+// or box-drawing wall cannot dominate the token budget.
+function truncateMeme(text, maxChars = 20) {
+  const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
+  const chars = Array.from(flat);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : flat;
+}
+
+// Aggregated samples already may carry a "×repeat" suffix; truncate only the text part.
+function truncateSample(sample, maxChars = 20) {
+  const m = String(sample ?? '').match(/^(.*?)(×\d+)?$/u);
+  return `${truncateMeme(m?.[1] ?? '', maxChars)}${m?.[2] || ''}`;
+}
+
+function stripReplyAtPrefix(text) {
+  return String(text ?? '').replace(/^\s*回复\s*@[^:：]*[:：]\s*/, '');
+}
+
+function isUniformTimestamps(ts) {
+  if (!Array.isArray(ts) || ts.length < 3) return true;
+  const step = Number(ts[1]) - Number(ts[0]);
+  for (let i = 2; i < ts.length; i += 1) {
+    if (Number(ts[i]) - Number(ts[i - 1]) !== step) return false;
+  }
+  return step >= 0;
 }
 
 function wrapUgc(lines) {
@@ -30,11 +65,11 @@ function formatReadVideo(v) {
   const stat = v.stat || {};
   const owner = v.owner || {};
 
-  // Trusted structured metadata
+  // Trusted structured metadata (no free-form user text here; UP name lives inside UGC)
   const metaParts = [
     v.bvid || (v.aid ? `av${v.aid}` : ''),
-    owner.name ? `UP:${sanitizeUgc(owner.name)}(mid:${owner.mid || ''})` : '',
-    v.tname ? `分区:${v.tname}` : '',
+    `mid:${owner.mid || ''}`,
+    `分区:${v.tname || '无'}`,
     v.durationText || (v.durationSec ? `${v.durationSec}s` : ''),
     v.pubdate || '',
     `aid:${v.aid || ''} cid:${v.cid || ''}`,
@@ -61,10 +96,14 @@ function formatReadVideo(v) {
     lines.push('[字幕] 无');
   }
 
-  // Untrusted user-generated content block (title, desc, subtitle, comments, danmaku)
+  // Untrusted user-generated content block (UP name, title, desc, tags, subtitle, comments, danmaku)
   const ugc = [];
+  if (owner.name) ugc.push(`[UP主] ${owner.name}`);
   if (v.title) ugc.push(`[标题] ${v.title}`);
-  if (v.desc && String(v.desc).trim()) ugc.push(`[简介] ${String(v.desc).trim()}`);
+  ugc.push(`[简介] ${v.desc && String(v.desc).trim() ? String(v.desc).trim() : '(无)'}`);
+  if (Array.isArray(v.tags)) {
+    ugc.push(`[标签] ${v.tags.length > 0 ? v.tags.map((t) => truncateMeme(t, 24)).join(', ') : '(无)'}`);
+  }
 
   if (hasSubtitle) {
     const s = v.subtitle;
@@ -75,16 +114,22 @@ function formatReadVideo(v) {
   }
 
   if (Array.isArray(v.comments) && v.comments.length > 0) {
-    const totalReplyStr = stat.reply !== undefined ? `/共${fmtExact(stat.reply)}条` : '条';
-    ugc.push(`[热评 展示${v.comments.length}${totalReplyStr}]`);
+    // `stat.reply` is the platform-wide comment count INCLUDING nested replies, so it must
+    // never be presented as the denominator of the displayed top-level (主评) comments.
+    const totalStr = stat.reply !== undefined ? ` · 总评论${fmtExact(stat.reply)}条(含楼中楼)` : '';
+    ugc.push(`[热评 主评展示${v.comments.length}条${totalStr}]`);
     for (const c of v.comments) {
       const tag = c.tag ? `[${c.tag}]` : '';
-      const rc = c.rcount ? ` 💬${c.rcount}` : '';
-      ugc.push(`- ${tag}rpid:${c.rpid} ${c.uname} 👍${c.like}${rc}: ${c.message}`);
-      if (Array.isArray(c.replies) && c.replies.length > 0) {
-        for (const sub of c.replies) {
-          ugc.push(`  ↳ rpid:${sub.rpid} ${sub.uname} 👍${sub.like}: ${sub.message}`);
+      const replies = Array.isArray(c.replies) ? c.replies.filter((r) => r && r.message) : [];
+      if (replies.length > 0) {
+        ugc.push(`- ${tag ? `${tag} ` : ''}rpid:${c.rpid} ${c.uname} 👍${c.like}: ${c.message}`);
+        ugc.push(`  ↳ 回复展示${replies.length}/共${fmtExact(c.rcount || replies.length)}条`);
+        for (const sub of replies) {
+          ugc.push(`  ↳ ${sub.uname} 👍${sub.like}: ${stripReplyAtPrefix(sub.message)}`);
         }
+      } else {
+        const rc = c.rcount ? ` 💬${fmtExact(c.rcount)}` : '';
+        ugc.push(`- ${tag ? `${tag} ` : ''}rpid:${c.rpid} ${c.uname} 👍${c.like}${rc}: ${c.message}`);
       }
     }
   }
@@ -93,15 +138,18 @@ function formatReadVideo(v) {
     const dm = v.danmaku;
     ugc.push(`[弹幕 抓取${dm.totalFetched || 0} 去重后${dm.foldedCount || dm.totalFetched || 0}]`);
     if (Array.isArray(dm.hotPhrases) && dm.hotPhrases.length > 0) {
-      ugc.push(`热梗: ${dm.hotPhrases.slice(0, 6).map((h) => `${h.text}×${h.count}`).join(', ')}`);
+      const shown = dm.hotPhrases.slice(0, 6);
+      const hotTotal = Number(dm.hotPhrasesTotal ?? dm.hotPhrases.length);
+      const label = hotTotal > shown.length ? `热梗 top${shown.length}` : '热梗';
+      ugc.push(`${label}: ${shown.map((h) => `${truncateMeme(h.text)}×${h.count}`).join(', ')}`);
     }
     if (Array.isArray(dm.peakMoments) && dm.peakMoments.length > 0) {
       ugc.push(
-        `高能: ${dm.peakMoments.map((p) => `${p.range} ${p.count}条 (${(p.samples || []).slice(0, 3).join(' / ')})`).join(' ; ')}`,
+        `高能(按条数降序): ${dm.peakMoments.map((p) => `${p.range} ${p.count}条 (${(p.samples || []).slice(0, 3).map((s) => truncateSample(s)).join(' / ')})`).join(' ; ')}`,
       );
     }
     if (Array.isArray(dm.samples) && dm.samples.length > 0) {
-      ugc.push('样本:');
+      ugc.push(`样本(均匀抽样${dm.samples.length}/${dm.totalFetched || dm.samples.length}):`);
       for (const x of dm.samples) {
         ugc.push(`[${x.time}] ${x.text}${x.repeat > 1 ? `×${x.repeat}` : ''}`);
       }
@@ -122,24 +170,25 @@ function formatReadVideo(v) {
       const sheetHeader = gi.totalSheets > 1
         ? `分片${(gi.returnedSheets || []).join(',')}/${gi.totalSheets}`
         : '1张';
-      lines.push(`[画面] 雪碧图 ${sheetHeader} ${gi.cols}×${gi.rows}${cellStr}${gi.totalFrames ? ` 共${gi.totalFrames}帧` : ''}`);
+      // Report the rows actually present in the returned image(s): blank-row trimming can make
+      // the image shorter than the nominal grid, and the model indexes cells by real geometry.
+      const effectiveRows = (img) => (img?.trimmedBlackBars?.rowsKept ?? gi.rows);
+      const actualRows = imgs.length > 0 && imgs.every((img) => effectiveRows(img) === effectiveRows(imgs[0]))
+        ? effectiveRows(imgs[0])
+        : gi.rows;
+      lines.push(`[画面] 雪碧图 ${sheetHeader} ${gi.cols}×${actualRows}${cellStr}${gi.totalFrames ? ` 共${gi.totalFrames}帧` : ''}`);
       if (Array.isArray(gi.sheets) && gi.sheets.length > 1) {
         lines.push(`分片目录: ${gi.sheets.map((s) => `#${s.sheet}(${s.range || `${s.frames || '?'}帧`})`).join(' / ')}`);
       }
       for (const img of imgs) {
-        const trimStr = img.trimmedBlackBars
-          ? ` 已去黑边→${img.trimmedBlackBars.rowsKept}行(${img.trimmedBlackBars.width}×${img.trimmedBlackBars.height})`
-          : '';
-        const prefix = gi.totalSheets > 1 ? `分片#${img.sheet}(${img.range || ''}${trimStr})` : `${img.range || ''}${trimStr}`.trim();
+        const prefix = gi.totalSheets > 1 ? `分片#${img.sheet}(${img.range || ''})` : `${img.range || ''}`.trim();
         if (Array.isArray(img.timestampsSec) && img.timestampsSec.length > 0) {
-          lines.push(`${prefix ? `${prefix} | ` : ''}帧时间戳(秒): ${img.timestampsSec.join(',')}`);
+          const tsSuffix = isUniformTimestamps(img.timestampsSec) ? '' : ',非等间隔勿按等间隔推算';
+          lines.push(`${prefix ? `${prefix} | ` : ''}帧时间戳(秒${tsSuffix}): ${img.timestampsSec.join(',')}`);
         } else if (prefix) {
           lines.push(prefix);
         }
       }
-      lines.push(
-        `提示: 第 r 行第 c 格对应第 (r-1)*${gi.cols}+c 个时间戳；需看细节可优先用本地工具按 ${gi.cellWidth || 480}×${gi.cellHeight || 270} 裁剪放大，无本地裁剪工具可调 bili_crop_video_frame。`,
-      );
     } else if (vis.mode === 'cover') {
       lines.push(`[画面] 封面图 ${vis.coverUrl || ''}`);
     }
@@ -176,19 +225,27 @@ function formatDanmaku(out) {
     filterParts.push(`${out.timeFilter.startSec ?? 0}s-${out.timeFilter.endSec ?? 'end'}s`);
   }
   if (out.keyword) filterParts.push(`kw="${sanitizeUgc(out.keyword)}"`);
+  const samplingKind = out.sampling === 'chronological' ? '顺序前N条' : '均匀抽样';
+  const sampleMethod = out.sampling === 'chronological' ? '顺序取前' : '均匀抽样';
   lines.push(
-    `[弹幕] ${out.bvid || ''} | 抓取${out.totalFetched}条 命中${out.matchedCount}条 (${out.sampling})${filterParts.length ? ` [${filterParts.join(' ')}]` : ''}`,
+    `[弹幕] ${out.bvid || ''} | 抓取${out.totalFetched}条 命中${out.matchedCount}条 (${samplingKind})${filterParts.length ? ` [${filterParts.join(' ')}]` : ''}`,
   );
   const ugc = [];
   if (out.title) ugc.push(`[标题] ${out.title}`);
   if (Array.isArray(out.hotPhrases) && out.hotPhrases.length > 0) {
-    ugc.push(`热梗: ${out.hotPhrases.map((h) => `${h.text}×${h.count}`).join(', ')}`);
+    const shown = out.hotPhrases.slice(0, 6);
+    const hotTotal = Number(out.hotPhrasesTotal ?? out.hotPhrases.length);
+    const label = hotTotal > shown.length ? `热梗 top${shown.length}` : '热梗';
+    ugc.push(`${label}: ${shown.map((h) => `${truncateMeme(h.text)}×${h.count}`).join(', ')}`);
   }
   if (Array.isArray(out.peakMoments) && out.peakMoments.length > 0) {
-    ugc.push(`高能: ${out.peakMoments.map((p) => `${p.range} ${p.count}条 (${(p.samples || []).slice(0, 3).join(' / ')})`).join(' ; ')}`);
+    ugc.push(
+      `高能(按条数降序): ${out.peakMoments.map((p) => `${p.range} ${p.count}条 (${(p.samples || []).slice(0, 3).map((s) => truncateSample(s)).join(' / ')})`).join(' ; ')}`,
+    );
   }
   if (Array.isArray(out.items) && out.items.length > 0) {
-    ugc.push('样本:');
+    const denom = Number.isFinite(Number(out.matchedCount)) ? out.matchedCount : out.totalFetched ?? out.items.length;
+    ugc.push(`样本(${sampleMethod}${out.items.length}/${denom}):`);
     for (const x of out.items) {
       ugc.push(`[${x.time}] ${x.text}${x.repeat > 1 ? `×${x.repeat}` : ''}`);
     }
@@ -206,12 +263,12 @@ function formatCommentReplies(out) {
   const ugc = [];
   if (out.rootComment) {
     const rc = out.rootComment;
-    ugc.push(`根评论 ${rc.uname} 👍${rc.like}: ${rc.message}`);
+    ugc.push(`根评论 ${rc.uname} 👍${rc.like}: ${stripReplyAtPrefix(rc.message)}`);
   }
   if (Array.isArray(out.items) && out.items.length > 0) {
     for (const r of out.items) {
       const parentStr = r.parent && r.parent !== out.rootRpid ? ` parent:${r.parent}` : '';
-      ugc.push(`- rpid:${r.rpid} ${r.uname} 👍${r.like}${parentStr}: ${r.message}`);
+      ugc.push(`- rpid:${r.rpid} ${r.uname} 👍${r.like}${parentStr}: ${stripReplyAtPrefix(r.message)}`);
     }
   } else {
     ugc.push('(暂无更多楼中楼回复)');
@@ -362,9 +419,14 @@ export function formatMcpToolOutput(toolName, out) {
         const extra = [out.window ? `window=${out.window}` : '', out.beijingTime ? `beijingTime=${out.beijingTime}` : '', out.keyword ? `keyword=${out.keyword}` : ''].filter(Boolean).join(', ');
         return `[漫游未触发] reason=${out.reason || 'unknown'}${extra ? ` (${extra})` : ''}`;
       }
-      return `[漫游选题] 关键词:${out.keyword || ''} 今日第${out.roamUsedToday || 1}次\n${formatReadVideo(out.video)}`;
-    case 'bili_reply_comment':
-      return `[评论已发送] ${out.bvid || out.oid || ''} rpid:${out.rpid || ''}${out.url ? ` ${out.url}` : ''} | 今日配额:${out.commentsUsed ?? '?'}/${out.commentsLimit ?? '?'}`;
+      return `[漫游选题] 关键词:${sanitizeUgc(out.keyword || '')} 今日第${out.roamUsedToday || 1}次\n${formatReadVideo(out.video)}`;
+    case 'bili_reply_comment': {
+      const quota = [
+        out.commentsUsed !== undefined ? `今日配额:${out.commentsUsed}/${out.commentsLimit}` : '',
+        out.commentsHourlyUsed !== undefined ? `本小时:${out.commentsHourlyUsed}/${out.commentsHourlyLimit}` : '',
+      ].filter(Boolean).join(' | ');
+      return `[评论已发送] ${out.bvid || out.oid || ''} rpid:${out.rpid || ''}${out.url ? ` ${out.url}` : ''}${quota ? ` | ${quota}` : ''}`;
+    }
     case 'bili_send_dm':
       return `[私信已发送] toMid:${out.toMid || ''}${out.msgKey ? ` msgKey:${out.msgKey}` : ''}`;
     case 'bili_like_video':
