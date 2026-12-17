@@ -18,6 +18,10 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
   const ownerMid = String(env.BILI_OWNER_MID || '').trim();
   const dailyCommentLimit = Math.max(1, Math.min(Number(env.BILI_DAILY_COMMENT_LIMIT) || 50, 100));
   const hourlyCommentLimit = Math.max(1, Math.min(Number(env.BILI_HOURLY_COMMENT_LIMIT) || 10, 50));
+  const rawCooldown = env.BILI_COMMENT_COOLDOWN_SEC;
+  const commentCooldownSec = rawCooldown !== undefined && rawCooldown !== ''
+    ? Math.max(0, Math.min(Number(rawCooldown) || 0, 3600))
+    : 300;
   const allowSendDm = String(env.BILI_ALLOW_SEND_DM || '').toLowerCase() === 'true';
   const allowPublicComment = String(env.BILI_ALLOW_PUBLIC_COMMENT || '').toLowerCase() === 'true';
   const allowLike = String(env.BILI_ALLOW_LIKE || '').toLowerCase() === 'true';
@@ -284,7 +288,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
     },
     {
       name: 'bili_reply_comment',
-      description: '在 B 站视频评论区发表评论或回复指定评论（支持附带图片，受北京时间 01:00–07:00 禁用与每日配额保护）。',
+      description: '在 B 站视频评论区发表评论或回复指定评论（支持附带图片，受北京时间 01:00–07:00 禁用、每日/每小时配额与最小发送间隔冷却保护）。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -312,6 +316,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           imageBase64,
           dailyLimit: dailyCommentLimit,
           hourlyLimit: hourlyCommentLimit,
+          cooldownSec: commentCooldownSec,
         });
       },
     },

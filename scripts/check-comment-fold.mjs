@@ -127,7 +127,7 @@ function loadKvCredentials() {
 }
 
 function loadRecentTargetsFromD1(limit) {
-  const sql = `SELECT id, created_at, content FROM memories WHERE category = 'bili_video' ORDER BY id DESC LIMIT ${limit};`;
+  const sql = `SELECT id, created_at, content FROM memories WHERE category IN ('bili_video', 'task_log') ORDER BY id DESC LIMIT ${limit};`;
   const raw = runWrangler(['d1', 'execute', 'bili-memory-db', '--remote', '--command', sql, '--json']);
   const parsed = JSON.parse(raw);
   const rows = parsed?.[0]?.results || [];
@@ -137,20 +137,21 @@ function loadRecentTargetsFromD1(limit) {
 
   for (const row of rows) {
     const content = String(row.content || '');
-    // 按每个 BV 号切分，再截断到句末（；或。），避免跨视频错配 rpid
+    // 按每个 BV 号切分，再截断到句末（；或。或换行），避免跨视频错配 rpid
     const chunks = content.split(/(?=BV[0-9A-Za-z]{10})/);
     for (const rawChunk of chunks) {
       const bvMatch = rawChunk.match(/^(BV[0-9A-Za-z]{10})/);
       if (!bvMatch) continue;
       const bvid = bvMatch[1];
-      const seg = rawChunk.split(/[；。]/)[0];
+      const seg = rawChunk.split(/[；。\n]/)[0];
       if (/不(?:要)?(?:对\s*BV[0-9A-Za-z]{10}\s*)?(?:重复)?(?:刷\/)?评/.test(seg)) continue;
+      if (/此前已评论过|未重复评论|未互动|纯看|跳过/.test(seg)) continue;
 
-      const hasComment = /(?:[+＋]\s*评论|留.*?评论|已评论|评论\s*\(rpid=|回复\s*\(rpid=|发表.*?评论|留言)/.test(seg);
+      const commentRpidMatch = seg.match(/(?:评论|回复)[^。\n]*?rpid\s*[=:]\s*(\d{6,})/);
+      const allRpids = [...seg.matchAll(/rpid\s*[=:]\s*(\d{6,})/g)];
+      const rpid = commentRpidMatch ? commentRpidMatch[1] : (allRpids.length > 0 ? allRpids[allRpids.length - 1][1] : '');
+      const hasComment = Boolean(commentRpidMatch) || /(?:[+＋]\s*评论|留.*?评论|已评论|评论玩梗|评论调侃|并评论|发表.*?评论|留言)/.test(seg);
       if (!hasComment) continue;
-
-      const rpidMatch = seg.match(/rpid\s*=\s*(\d{6,})/);
-      const rpid = rpidMatch ? rpidMatch[1] : '';
       const key = `${bvid}:${rpid}`;
       if (seen.has(key)) continue;
       seen.add(key);

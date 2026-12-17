@@ -1044,9 +1044,10 @@ export function createBiliClient({
   function getTodayQuota(dailyLimit = 50, hourlyLimit = 10) {
     const bj = getBeijingTimeInfo();
     const today = bj.date;
-    const q = readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0 });
+    const q = readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0, lastCommentAt: 0 });
     const used = q?.date === today ? (Number(q.comments) || 0) : 0;
     const hourlyUsed = q?.hourKey === bj.hourKey ? (Number(q.hourlyComments) || 0) : 0;
+    const lastCommentAt = Number(q?.lastCommentAt) || 0;
     return {
       date: today,
       hourKey: bj.hourKey,
@@ -1054,13 +1055,15 @@ export function createBiliClient({
       commentsLimit: dailyLimit,
       commentsHourlyUsed: hourlyUsed,
       commentsHourlyLimit: hourlyLimit,
+      lastCommentAt,
     };
   }
 
   function incrementCommentQuota() {
     const bj = getBeijingTimeInfo();
     const today = bj.date;
-    const q = readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0 });
+    const currentNow = now();
+    const q = readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0, lastCommentAt: 0 });
     const used = q?.date === today ? (Number(q.comments) || 0) : 0;
     const hourlyUsed = q?.hourKey === bj.hourKey ? (Number(q.hourlyComments) || 0) : 0;
     atomicWriteSecretJson(storage, quotaFile(), {
@@ -1068,7 +1071,8 @@ export function createBiliClient({
       comments: used + 1,
       hourKey: bj.hourKey,
       hourlyComments: hourlyUsed + 1,
-      updatedAt: new Date(now()).toISOString(),
+      lastCommentAt: currentNow,
+      updatedAt: new Date(currentNow).toISOString(),
     });
   }
 
@@ -3034,6 +3038,7 @@ export function createBiliClient({
     imageBase64 = '',
     dailyLimit = 50,
     hourlyLimit = 10,
+    cooldownSec = 300,
   } = {}) {
     const msg = String(message || '').trim();
     if (!msg) throw new Error('评论内容不能为空');
@@ -3045,6 +3050,14 @@ export function createBiliClient({
     }
     if (dailyLimit <= 0 || quota.commentsUsed >= dailyLimit) {
       throw new Error(`已达今日 B 站评论发送上限（${quota.commentsUsed}/${dailyLimit}），已拦截发送`);
+    }
+    if (cooldownSec > 0 && quota.lastCommentAt > 0) {
+      const elapsedMs = now() - quota.lastCommentAt;
+      const cooldownMs = cooldownSec * 1000;
+      if (elapsedMs >= 0 && elapsedMs < cooldownMs) {
+        const waitSec = Math.ceil((cooldownMs - elapsedMs) / 1000);
+        throw new Error(`评论冷却中：距上次发表评论仅过去 ${Math.floor(elapsedMs / 1000)} 秒，需至少间隔 ${cooldownSec} 秒（请等待约 ${waitSec} 秒后再试）`);
+      }
     }
 
     const cred = loadStoredCred();

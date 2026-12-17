@@ -1484,6 +1484,14 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   assert.ok(receipt.includes('今日配额:1/7'), `receipt must show real daily quota, got: ${receipt}`);
   assert.ok(receipt.includes('本小时:1/3'), `receipt must show real hourly quota, got: ${receipt}`);
   assert.ok(!receipt.includes('?/?'), 'receipt must not contain placeholder quotas');
+
+  await assert.rejects(
+    () => bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '111', message: '连发测试', dailyLimit: 7, hourlyLimit: 3, cooldownSec: 300 }),
+    /评论冷却中/,
+    'second comment within cooldown window must be rejected',
+  );
+  const sentNoCooldown = await bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '111', message: '无冷却测试', dailyLimit: 7, hourlyLimit: 3, cooldownSec: 0 });
+  assert.equal(sentNoCooldown.commentsUsed, 2);
 }
 
 console.log('✅ All smoke tests passed!');
