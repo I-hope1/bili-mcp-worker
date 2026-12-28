@@ -1821,7 +1821,7 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
     }));
   };
 
-  // 21a. sendComment: timeout on attempt 1 + reply/main positively confirms absent -> retries once under same quota slot
+  // 21a. An empty first page after a timeout cannot rule out a successful POST.
   {
     const kv = makeMockKv();
     await seedCred(kv);
@@ -1863,11 +1863,12 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
     };
     const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
     const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, now: fixedNow, throttleGapMs: 0 });
-    const res = await bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '12345', message: '超时重试测试', dailyLimit: 10, hourlyLimit: 4, cooldownSec: 0 });
-    assert.equal(res.ok, true);
-    assert.equal(res.rpid, '5550001');
-    assert.equal(res.commentsUsed, 1, 'retry must reuse the same single reserved quota slot');
-    assert.equal(addAttempts, 2);
+    await assert.rejects(
+      bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '12345', message: '超时重试测试', dailyLimit: 10, hourlyLimit: 4, cooldownSec: 0 }),
+      /结果未知/,
+    );
+    assert.equal(bili.getTodayQuota().commentsUsed, 1);
+    assert.equal(addAttempts, 1);
     assert.equal(ticketSawFastMode, true);
     assert.ok(ticketBody.includes('csrf='));
   }

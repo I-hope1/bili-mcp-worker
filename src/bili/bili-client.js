@@ -578,26 +578,12 @@ export function createBiliClient({
     timeoutMs = 15_000,
     retryDelayMs = 400,
     externalSignal = null,
-    beforeRetry = null,
   } = {}) {
     let lastErr = null;
     let lastRes = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (attempt > 0) {
-        if (beforeRetry) {
-          const decision = await beforeRetry({ attempt, lastErr, lastRes });
-          if (decision?.stop) {
-            if (decision.recovered !== undefined) return { recovered: decision.recovered };
-            if (lastRes) return { res: lastRes };
-            throw lastErr || new Error('请求失败');
-          }
-          if (decision !== undefined && decision?.recovered !== undefined) {
-            return { recovered: decision.recovered };
-          }
-        }
-        if (retryDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
-        }
+      if (attempt > 0 && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
       }
       const attemptSignal = externalSignal
         ? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
@@ -1337,8 +1323,41 @@ export function createBiliClient({
     }
   }
 
-  // Reserve before dispatch. On unknown outcomes (network/timeout without positive proof of absence),
-  // keep the reservation and never blindly re-POST. Only refund an explicit rejection of our own write.
+  // Retain charged IDs for the current Beijing day only. A late rejection can
+  // refund its own slot even after a newer request has completed.
+  function reserveQuota(current, next, id) {
+    const isComment = next.date !== undefined;
+    const sameDay = isComment ? current.date === next.date : current.daily?.date === next.daily.date;
+    const charges = sameDay ? current.charges ?? {} : {};
+    if (isComment) {
+      // Preserve the cooldown from the previous day or a pre-upgrade record.
+      next.baseCommentAt = Number((sameDay ? current.baseCommentAt : undefined) ?? current.lastCommentAt) || 0;
+    }
+    return { ...next, charges: { ...charges, [id]: next.lastCommentAt ?? true } };
+  }
+
+  function refundQuota(current, reserved, id) {
+    // A day rollover already discarded this charge.
+    if (!Object.hasOwn(current.charges ?? {}, id)) return;
+    const charges = { ...current.charges };
+    delete charges[id];
+    if (reserved.date !== undefined) {
+      return {
+        ...current, charges, comments: current.comments - 1,
+        hourlyComments: current.hourlyComments - Number(current.hourKey === reserved.hourKey),
+        lastCommentAt: Math.max(current.baseCommentAt, ...Object.values(charges)),
+      };
+    }
+    return {
+      ...current, charges,
+      daily: { ...current.daily, count: current.daily.count - 1 },
+      hourly: {
+        ...current.hourly,
+        count: current.hourly.count - Number(current.hourly.hourKey === reserved.hourly.hourKey),
+      },
+    };
+  }
+
   async function postWithQuota(key, reserve, url, headers, body, {
     retry = false,
     verifyAfterRetryableError = null,
@@ -1346,53 +1365,36 @@ export function createBiliClient({
     retryDelayMs = 400,
   } = {}) {
     const reservationId = crypto.randomUUID();
-    let previous;
     const reserved = await storage.updateJson(key, current => {
       if (getBeijingTimeInfo().isQuietHours) throw new Error('已进入夜间静默时段');
-      previous = current;
-      return { ...reserve(current), reservationId };
+      return reserveQuota(current, reserve(current), reservationId);
     });
 
-    const maxAttempts = (retry || verifyAfterRetryableError) ? 2 : 1;
-    let outcome;
+    let res;
     try {
-      outcome = await fetchWithRetry(
-        url,
-        { method: 'POST', headers, body },
-        {
-          maxAttempts,
-          timeoutMs,
-          retryDelayMs,
-          beforeRetry: verifyAfterRetryableError
-            ? async () => {
-                const check = await verifyAfterRetryableError();
-                if (check?.status === 'found') return { stop: true, recovered: check };
-                if (check?.status === 'absent') return undefined; // Positively absent -> safe to retry once
-                return { stop: true }; // Unknown outcome -> keep reservation, do NOT retry POST
-              }
-            : null,
-        },
-      );
+      ({ res } = await fetchWithRetry(url, { method: 'POST', headers, body }, {
+        maxAttempts: retry ? 2 : 1, timeoutMs, retryDelayMs,
+      }));
     } catch (err) {
-      if (verifyAfterRetryableError && isRetryableFetchError(err)) {
-        const check = await verifyAfterRetryableError();
-        if (check?.status === 'found') {
-          return { res: null, j: null, reserved, recovered: check };
-        }
-      }
-      throw err;
+      if (!verifyAfterRetryableError || !isRetryableFetchError(err)) throw err;
+      return recoverComment();
+    }
+    if (verifyAfterRetryableError && RETRYABLE_HTTP_STATUSES.has(res.status)) {
+      try { await res.body?.cancel(); } catch {}
+      return recoverComment();
     }
 
-    if (outcome.recovered) {
-      return { res: null, j: null, reserved, recovered: outcome.recovered };
+    async function recoverComment() {
+      const check = await verifyAfterRetryableError();
+      if (check.status === 'found') return { res: null, j: null, reserved, recovered: check };
+      throw new Error('评论发送结果未知，已保留配额，请核实后再操作');
     }
 
-    const res = outcome.res;
     const j = await readResponseExactJson(res).catch(() => ({}));
     const limited = res.status === 412 || res.status === 429;
     const alreadyLiked = key === videoLikeQuotaFile() && j?.code === 65006;
     if (limited || (typeof j?.code === 'number' && j.code !== 0 && !alreadyLiked)) {
-      await storage.updateJson(key, current => current.reservationId === reservationId ? previous : undefined);
+      await storage.updateJson(key, current => refundQuota(current, reserved, reservationId));
     }
     if (limited) {
       const mins = recordBan(`HTTP ${res.status}`);
@@ -3049,7 +3051,8 @@ export function createBiliClient({
     if (!nav?.data?.wbi_img) {
       throw new Error(`无法获取私信签名密钥：${nav?.message || '登录态可能已失效'}`);
     }
-    const size = Math.min(50, Math.max(5, Number(limit) || 20));
+    const count = Math.min(50, Math.max(1, Math.trunc(Number(limit) || 20)));
+    const size = Math.max(5, count);
     const q = signWbi({ talker_id: mid, session_type: 1, size, begin_seqno: 0 }, nav.data.wbi_img, now());
     const headers = await buildHeaders(cred, 'https://message.bilibili.com/');
     await throttle();
@@ -3072,7 +3075,7 @@ export function createBiliClient({
       ok: true,
       talkerMid: mid,
       selfMid: String(nav.data?.mid || cred.mid || ''),
-      messages: visible.slice(-size),
+      messages: visible.slice(-count),
     };
   }
 
@@ -3471,7 +3474,8 @@ export function createBiliClient({
         const rpid = String(hit.rpid_str ?? hit.rpid ?? '');
         if (rpid) return { status: 'found', rpid };
       }
-      return { status: 'absent' };
+      // A first page can be incomplete or lag behind a successful write.
+      return { status: 'unknown' };
     } catch {
       return { status: 'unknown' };
     }

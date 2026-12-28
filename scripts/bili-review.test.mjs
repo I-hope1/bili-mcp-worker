@@ -137,6 +137,15 @@ test('私信双方的消息应分别标明发送人',async()=>{
   assert.match(txt,/对方.*: 对方发的/);
 });
 
+test('私信 limit=1 只返回最新一条，上游仍至少拉取五条', async () => {
+  const f = fixture();
+  const { call } = await f.request();
+  const text = await call('bili_get_dm_messages', { talkerMid: '654321', limit: 1 });
+  assert.match(text, /对方发的/);
+  assert.doesNotMatch(text, /我发的/);
+  assert.equal(f.calls.find(u => u.pathname.endsWith('/fetch_session_msgs')).searchParams.get('size'), '5');
+});
+
 test('只查询点赞通知时，不应混入回复和 @', async()=>{
   const f=fixture();
   const txt=await (await f.request()).call('bili_get_inbox',{kind:'like'});
@@ -234,10 +243,45 @@ test('明确拒绝时退还评论名额，下一次仍可成功', async () => {
   assert.equal(count, 2);
 });
 
+for (const gap of [1000, 3600000, 86400000]) {
+  test(`较早评论被拒绝只退还原时段配额，间隔 ${gap}ms`, async () => {
+    const started = Promise.withResolvers();
+    const firstResponse = Promise.withResolvers();
+    let posts = 0;
+    const f = fixture({ post: () => {
+      if (++posts > 1) return Response.json({ code: 0, data: { rpid_str: '99' } });
+      started.resolve();
+      return firstResponse.promise;
+    } });
+    const send = async at => (await f.request(at)).bili.sendComment({
+      oid: '111', message: '测试', cooldownSec: 0, hourlyLimit: 2,
+    });
+    const first = send(noon);
+    await started.promise;
+    const later = noon + gap;
+    await send(later);
+    firstResponse.resolve(Response.json({ code: -1 }));
+    await assert.rejects(first, /评论发送失败/);
+    const quota = (await f.request(later)).bili.getTodayQuota();
+    assert.equal(quota.commentsUsed, 1);
+    assert.equal(quota.commentsHourlyUsed, 1);
+    assert.equal(quota.lastCommentAt, later);
+    assert.equal((await send(later + 1000)).commentsUsed, 2);
+  });
+}
+
+test('网关超时且无法确认评论时只提交一次', async () => {
+  const f = fixture({ post: () => new Response(null, { status: 504 }) });
+  const { bili } = await f.request();
+  await assert.rejects(bili.sendComment({ oid: '111', message: '测试' }), /结果未知/);
+  assert.equal(f.calls.filter(u => u.pathname.endsWith('/reply/add')).length, 1);
+  assert.equal(bili.getTodayQuota().commentsUsed, 1);
+});
+
 test('结果未知时保留预占，超时不重发', async () => {
   const f = fixture({ post: () => { throw new Error('timeout'); } });
   const send = async () => (await f.request()).bili.sendComment({ oid: '111', message: '测试' });
-  await assert.rejects(send(), /timeout/);
+  await assert.rejects(send(), /结果未知/);
   await assert.rejects(send(), /冷却/);
   assert.equal(f.calls.filter(u => u.pathname.endsWith('/reply/add')).length, 1);
 });
