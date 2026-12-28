@@ -735,7 +735,8 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   const reqA = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
   const reqB = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
   const biliA = createBiliClient({ storage: reqA.store, fetchImpl: okLikeFetch, now: fixedNow, throttleGapMs: 0 });
-  const biliB = createBiliClient({ storage: reqB.store, fetchImpl: okLikeFetch, now: fixedNow, throttleGapMs: 0 });
+  // Keep the stale snapshot, but send after the shared three-second like interval.
+  const biliB = createBiliClient({ storage: reqB.store, fetchImpl: okLikeFetch, now: () => fixedNow() + 3000, throttleGapMs: 0 });
 
   await biliA.likeVideo({ target: 'BV11R3G6VEtu' });
   await reqA.flush();

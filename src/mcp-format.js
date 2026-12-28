@@ -87,7 +87,7 @@ function formatReadVideo(v) {
 
   if (Array.isArray(v.pages) && v.pages.length > 1) {
     const pList = v.pages.slice(0, 12).map((p) => `P${p.page}:${sanitizeUgc(p.part)}(${p.duration}s)`).join(' / ');
-    lines.push(`[分P 当前P${v.page || 1}/共${v.pages.length}P] ${pList}`);
+    lines.push(`[分P 当前P${v.page || 1}/共${v.totalPages ?? v.pages.length}P] ${pList}`);
   }
 
   // Explicit subtitle availability status
@@ -197,7 +197,7 @@ function formatReadVideo(v) {
   // Audio stream (trusted)
   if (v.audio && v.audio.url) {
     const mb = v.audio.estimatedMB ? `≈${v.audio.estimatedMB}MB ` : '';
-    const exp = v.audio.expiresAt ? `有效期15分钟，至 ${v.audio.expiresAt}，curl -sL 直下` : '15分钟有效，curl -sL 直下';
+    const exp = v.audio.expiresAt ? `有效期15分钟，至 ${v.audio.expiresAt}，curl -sL 直下` : 'CDN 直链，可能需要 Referer';
     lines.push(`[音频] ${mb}${v.audio.url} (${exp})`);
   }
 
@@ -353,7 +353,8 @@ function formatDmHistory(out) {
   const lines = [`[私信历史] talkerMid:${out.talkerMid} 展示${msgs.length}条`];
   const ugc = [];
   for (const m of msgs) {
-    const who = String(m.senderMid || m.sender_uid || '') === String(out.selfMid || '') ? '我' : `对方(mid:${m.senderMid || out.talkerMid})`;
+    const sender = String(m.sender || m.senderMid || m.sender_uid || '');
+    const who = sender && sender === String(out.selfMid) ? '我' : `对方(mid:${sender || out.talkerMid})`;
     const t = m.timeText || (m.ts ? new Date(Number(m.ts) * 1000).toISOString().slice(0, 19).replace('T', ' ') : '');
     ugc.push(`[${t}] ${who}: ${m.text || m.content || ''}`);
   }
@@ -367,8 +368,11 @@ function formatStatus(s) {
   const ban = s.ban || {};
   const cq = s.commentQuota || {};
   const lq = s.likeQuota || {};
+  const verification = s.onlineValid == null
+    ? (s.onlineError ? ` | 在线校验失败:${s.onlineError}` : '')
+    : ` | 在线校验:${s.onlineValid ? '有效' : `异常(${s.onlineError || ''})`}`;
   return [
-    `[账号] ${s.loggedIn ? `${sanitizeUgc(acc.uname || '')}(mid:${acc.mid || ''} Lv.${acc.level ?? '?'})` : '未登录'}${s.onlineValid !== undefined ? ` | 在线校验:${s.onlineValid ? '有效' : `异常(${s.onlineError || ''})`}` : ''}`,
+    `[账号] ${s.loggedIn ? `${sanitizeUgc(acc.uname || '')}(mid:${acc.mid || ''} Lv.${acc.level ?? '?'})` : '未登录'}${verification}`,
     `[时段与风控] 北京时间:${qh.beijingTime || ''} | 夜间静默(${qh.window || '01:00-07:00'}):${qh.active ? '生效中' : '未激活'} | 风控熔断:${ban.active ? `剩${ban.minutesLeft}分钟(${ban.why})` : '正常'}`,
     `[配额] 评论(时/日):${cq.hourly || '?'}/${cq.daily || '?'} | 视频赞(时/日):${lq.videoHourly || '?'}/${lq.videoDaily || '?'} | 评论赞(时/日):${lq.commentHourly || '?'}/${lq.commentDaily || '?'}`,
   ].join('\n');

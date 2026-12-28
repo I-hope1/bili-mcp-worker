@@ -61,7 +61,7 @@
 | | `bili_search_users` | 按关键词搜索 B 站 UP 主/用户（支持默认/粉丝数/等级排序，返回简介、粉丝数与近期代表视频） |
 | | `bili_get_user` | 读取 UP 主/用户的昵称、个人简介（签名）、等级、认证与粉丝/投稿/获赞统计 |
 | | `bili_get_user_videos` | 获取指定 UP 主的投稿视频列表（支持按最新/最多播放/最多收藏排序及空间内关键词筛选） |
-| | `bili_get_inbox` | 读取收件箱未读数与最近 `@我` / 回复 / 收到赞通知 |
+| | `bili_get_inbox` | 读取收件箱最近 `@我` / 回复 / 收到赞通知 |
 | | `bili_get_dm_messages` | 读取与指定 UID 的私信历史 |
 | | `bili_roam_pick` | 按关键词随机挑选未看过的视频并读取详情（适合定时巡检） |
 | **主动互动** *(默认关闭)* | `bili_reply_comment` | 发表或回复评论（支持附带图片，需 `BILI_ALLOW_PUBLIC_COMMENT=true`，受时段与配额保护） |
@@ -101,6 +101,8 @@ gcloud run deploy bili-mcp-worker \
 
 ### C. 手动部署到 Cloudflare Workers
 
+**已有部署升级**：先运行下方的 D1 迁移命令，再部署 Worker。迁移 `0002_action_state.sql` 创建配额和巡站历史表。首次更新各项记录时沿用现有 KV 数据，此后以 D1 为准。切换期间请避免新旧版本同时执行互动任务，旧版本无法读取 D1 的新计数。
+
 1. 复制本地私有配置并创建 KV 与 D1：
    ```bash
    cp wrangler.toml wrangler.local.toml
@@ -138,6 +140,12 @@ https://<your-service-domain>/login
    > “先调用 `memory_search` 查看上次巡检记录，再调用 `bili_get_inbox` 和 `bili_roam_pick` 检查新通知与推荐视频，总结重点后用 `memory_save` 记录本次结论。”
 
 ---
+
+## 并发与计数
+
+- `bili_roam_pick` 默认 `force=false`。即使指定 `force=true`，仍遵守北京时间夜间静默及本次传入的 `dailyMax`（默认 5，范围 0–5）。并发请求可能都读取候选视频，只有成功登记的请求会返回选题。
+- 公开评论、视频赞、评论赞在提交前预占配额。上游明确拒绝时，仅回退仍属于该请求的预占。超时或响应不明时保留计数，不自动重发。并发点赞可能收到冷却提示。
+- Netlify 通过强一致读取和 ETag 条件写入更新账本，Firestore 使用文档版本及创建前置条件。两者无需手动迁移。
 
 ## 本地测试
 
