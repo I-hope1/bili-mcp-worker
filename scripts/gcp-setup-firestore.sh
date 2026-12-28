@@ -36,6 +36,13 @@ else
   fi
 fi
 
+# Firestore TTL needs a timestamp field. The application also checks expiry on every read.
+KV_PREFIX="$(printf '%s' "${FIRESTORE_COLLECTION_PREFIX:-bili_mcp}" | LC_ALL=C tr -cd 'a-zA-Z0-9_-')"
+gcloud firestore fields ttls update imageExpiresAt \
+  --collection-group="${KV_PREFIX:-bili_mcp}_kv" \
+  --database="${FIRESTORE_DATABASE_ID:-(default)}" \
+  --project="$PROJECT_ID" --enable-ttl --async --quiet
+
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)' 2>/dev/null || true)"
 if [[ -n "$PROJECT_NUMBER" ]]; then
   SA="serviceAccount:${PROJECT_NUMBER}-compute@developer.gserviceaccount.com"

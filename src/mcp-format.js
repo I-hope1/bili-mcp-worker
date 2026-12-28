@@ -59,6 +59,11 @@ function fmtExact(n) {
   return Number.isFinite(num) ? String(num) : String(n ?? 0);
 }
 
+function formatImageLink(label, image) {
+  if (image.shortUrlError) return `[${label}] 短链生成失败，${image.shortUrlError}，请查看图片附件`;
+  return `[${label}] ${image.shortUrl} (30分钟有效)`;
+}
+
 function formatReadVideo(v) {
   if (!v || typeof v !== 'object') return String(v ?? '');
   const lines = [];
@@ -188,9 +193,17 @@ function formatReadVideo(v) {
         } else if (prefix) {
           lines.push(prefix);
         }
+        if (img.shortUrl || img.shortUrlError) {
+          const label = gi.totalSheets > 1 ? `雪碧图#${img.sheet}` : '雪碧图';
+          lines.push(formatImageLink(label, img));
+        }
       }
     } else if (vis.mode === 'cover') {
-      lines.push(`[画面] 封面图 ${vis.coverUrl || ''}`);
+      if (vis.shortUrl || vis.shortUrlError) {
+        lines.push(formatImageLink('封面图', vis));
+      } else {
+        lines.push(`[画面] 封面图 ${vis.coverUrl || ''}`);
+      }
     }
   }
 
@@ -213,6 +226,9 @@ function formatCropVideoFrame(out) {
   );
   if (Array.isArray(out.frames) && out.frames.length > 0) {
     lines.push(`包含帧: ${out.frames.map((f) => `(${f.row},${f.col})=${f.time ?? '?'}`).join(', ')}`);
+  }
+  if (out.visual?.shortUrl || out.visual?.shortUrlError) {
+    lines.push(formatImageLink(out.cropped ? '裁剪图' : '回退雪碧图', out.visual));
   }
   if (out.note) lines.push(out.note);
   return lines.join('\n');

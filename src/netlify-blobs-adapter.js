@@ -122,3 +122,17 @@ export function createNetlifyBlobsStores({ kvStore, memStore }) {
 
   return { kv, db };
 }
+
+// Image keys contain the 12-digit hex expiry followed by a random 96-bit ID.
+export async function deleteExpiredImages(kvStore, now = Date.now()) {
+  // The SDK can list URL-decoded keys even though the adapter encodes them on write.
+  for await (const { blobs } of kvStore.list({ prefix: 'img', paginate: true })) {
+    const expired = blobs.filter(({ key }) => {
+      const match = /^img(?::|%3A)([a-f0-9]{12})[a-f0-9]{24}$/.exec(key);
+      return match && Number.parseInt(match[1], 16) <= now;
+    });
+    for (let i = 0; i < expired.length; i += 10) {
+      await Promise.all(expired.slice(i, i + 10).map(({ key }) => kvStore.delete(key)));
+    }
+  }
+}

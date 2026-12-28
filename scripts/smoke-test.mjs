@@ -5,7 +5,7 @@ import { createBiliFetch } from '../src/proxy-fetch.js';
 import { createBiliClient } from '../src/bili/bili-client.js';
 import { createKvBackedStateStore } from '../src/kv-store.js';
 import { createFirestoreStores } from '../src/firestore-adapter.js';
-import { createNetlifyBlobsStores } from '../src/netlify-blobs-adapter.js';
+import { createNetlifyBlobsStores, deleteExpiredImages } from '../src/netlify-blobs-adapter.js';
 import { createNodeServer } from '../src/node-server.js';
 
 function makeMockKv() {
@@ -308,6 +308,11 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   await kv.delete('oauth_access:bili_at_123');
   assert.equal(await kv.get('oauth_access:bili_at_123', 'text'), null);
 
+  await kv.put('img:ttl', 'sample', { expirationTtl: 1800 });
+  const imageFields = [...docs.values()].find(doc => doc.fields.key.stringValue === 'img:ttl').fields;
+  assert.equal(Date.parse(imageFields.imageExpiresAt.timestampValue), Number(imageFields.expiresAtMs.integerValue));
+  await kv.delete('img:ttl');
+
   const m1 = await db.saveMemory({ content: 'Cloud Run 台湾区直连测试通过', category: 'bili_video', tags: 'BV11R3G6VEtu' });
   const m2 = await db.saveMemory({ content: '另一条常规记录', category: 'task_log', tags: 'ops' });
   const hits = await db.searchMemories({ keyword: '台湾区', category: 'bili_video', limit: 10 });
@@ -398,6 +403,21 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   assert.equal(await kv.get('oauth_access:bili_at_nf', 'text'), '{"ok":true}');
   await kv.delete('oauth_access:bili_at_nf');
   assert.equal(await kv.get('oauth_access:bili_at_nf', 'text'), null);
+
+  const deleted = [];
+  const imgPrefix = encodeURIComponent('img:');
+  const expiredKey = imgPrefix + '000000000001' + 'a'.repeat(24);
+  const activeKey = imgPrefix + '000000000003' + 'b'.repeat(24);
+  await deleteExpiredImages({
+    async *list({ prefix, paginate }) {
+      assert.equal(prefix, 'img');
+      assert.equal(paginate, true);
+      yield { blobs: [{ key: activeKey }, { key: 'unrelated' }] };
+      yield { blobs: [{ key: expiredKey }, { key: decodeURIComponent(expiredKey) }, { key: imgPrefix + 'bad' }] };
+    },
+    async delete(key) { deleted.push(key); },
+  }, 2);
+  assert.deepEqual(deleted, [expiredKey, decodeURIComponent(expiredKey)]);
 
   const nfEnv = { MCP_AUTH_TOKEN: 'nf-secret', BILI_KV: kv, BILI_DB: db };
   const saveRes = await worker.fetch(
@@ -708,6 +728,73 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   const textSheet2 = bodySheet2.result.content[0].text;
   assert.ok(textSheet2.includes('分片2/2'));
   assert.ok(textSheet2.includes('帧时间戳(秒): 20,25,30'));
+
+  // Exercise the actual Worker writer and reader, mocking only upstream HTTP and KV.
+  const httpFetch = globalThis.fetch;
+  const callGrid = async (includeImageUrls, overrides = {}) => {
+    const req = new Request('https://example.com/mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer test-secret-token', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 43, method: 'tools/call',
+        params: {
+          name: 'bili_read_video',
+          arguments: { target: 'BV18pCizLE2N', visual: 'grid', gridSheetCount: 2, includeAudio: false, maxComments: 0, includeImageUrls },
+        },
+      }),
+    });
+    return (await (await worker.fetch(req, { ...env, BILI_KV: kv, ...overrides })).json()).result;
+  };
+  try {
+    globalThis.fetch = fakeFetch;
+    for (const badFlag of ['false', 'true', 1, null]) {
+      const bad = await callGrid(badFlag);
+      assert.equal(bad.isError, true);
+      assert.match(bad.content[0].text, /includeImageUrls/);
+    }
+    const writes = [];
+    const testKv = {
+      ...kv,
+      async put(key, value, opts) {
+        if (key.startsWith('img:')) {
+          if (writes.length) throw new Error('private storage error');
+          writes.push({ key, opts });
+        }
+        await kv.put(key, value, opts);
+      },
+    };
+    const disabled = await callGrid(false, { BILI_KV: testKv });
+    assert.equal(writes.length, 0);
+    assert.doesNotMatch(disabled.content[0].text, /短链|media\/img/);
+    const linked = await callGrid(true, { BILI_KV: testKv });
+    assert.equal(writes.length, 1, linked.content[0].text);
+    const [{ key, opts }] = writes;
+    assert.equal(opts.expirationTtl, 1800);
+    const token = key.slice(4);
+    const link = 'https://example.com/media/img/' + token;
+    assert.ok(linked.content[0].text.includes(link));
+    assert.match(linked.content[0].text, /#2.*存储写入失败/);
+    assert.doesNotMatch(linked.content[0].text, /private storage error/);
+    assert.equal(linked.content.length, 3);
+    const rec = JSON.parse(await kv.get(key));
+    assert.equal(Number.parseInt(token.slice(0, 12), 16), rec.expiresAtMs);
+    const image = await worker.fetch(new Request(link), { BILI_KV: kv });
+    assert.equal(image.status, 200);
+    assert.equal(image.headers.get('cache-control'), 'private, no-store');
+    assert.equal(Buffer.from(await image.arrayBuffer()).toString('base64'), linked.content[1].data);
+    await kv.put(key, JSON.stringify({ ...rec, expiresAtMs: Date.now() }));
+    assert.equal((await worker.fetch(new Request(link), { BILI_KV: kv })).status, 404);
+
+    globalThis.fetch = (url, init) => String(url).includes('sheet1.jpg')
+      ? new Response(new Uint8Array(600_000), { headers: { 'content-type': 'image/jpeg' } })
+      : fakeFetch(url, init);
+    const oversized = await callGrid(true, { __NODE_IMAGE_CROP: async () => null, STORAGE_MODE: 'firestore' });
+    assert.match(oversized.content[0].text, /#1.*Firestore/);
+    assert.match(oversized.content[0].text, /#2.*media\/img/);
+    assert.equal(oversized.content[1].data.length, 800_000);
+  } finally {
+    globalThis.fetch = httpFetch;
+  }
 }
 
 // 15. Video & comment like quota isolation + date regression guard on merge-on-flush
@@ -1492,6 +1579,114 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   );
   const sentNoCooldown = await bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '111', message: '无冷却测试', dailyLimit: 7, hourlyLimit: 3, cooldownSec: 0 });
   assert.equal(sentNoCooldown.commentsUsed, 2);
+}
+
+// 19. Short image links (/media/img/<token>) for spritesheet, cover, and cropped frame
+{
+  const { createBiliMcpHandler } = await import('../src/mcp-server.js');
+  const kv = makeMockKv();
+  const sampleBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4]);
+  const sampleB64 = Buffer.from(sampleBytes).toString('base64');
+
+  const storedUrls = [];
+  const createShortImageUrl = async ({ base64, mimeType }) => {
+    const token = `a1b2c3d4e5f60718293a4b5${storedUrls.length}`;
+    await kv.put(
+      `img:${token}`,
+      JSON.stringify({ base64, mimeType, expiresAtMs: Date.now() + 1800_000 }),
+      { expirationTtl: 1800 },
+    );
+    const u = `https://bili.example.com/media/img/${token}`;
+    storedUrls.push(u);
+    return { shortUrl: u };
+  };
+
+  const fakeBili = {
+    async readVideo(_target, { visual }) {
+      if (visual === 'cover') {
+        return {
+          bvid: 'BV1covertest1',
+          title: '封面测试',
+          visual: { mode: 'cover', coverUrl: 'https://i0.hdslb.com/cover.jpg', mimeType: 'image/jpeg', base64: sampleB64 },
+        };
+      }
+      return {
+        bvid: 'BV1gridtest01',
+        title: '雪碧图测试',
+        visual: {
+          mode: 'grid',
+          gridInfo: { cols: 10, rows: 10, totalSheets: 1, returnedSheets: [1], totalFrames: 12 },
+          images: [{ sheet: 1, range: '00:00-01:00', timestampsSec: [5, 10], mimeType: 'image/jpeg', base64: sampleB64 }],
+        },
+      };
+    },
+    async cropVideoFrame() {
+      return {
+        ok: true,
+        bvid: 'BV1croptest01',
+        cropped: true,
+        cropBox: { sheet: 1, row: 1, col: 2, spanCols: 1, spanRows: 1, left: 160, top: 0, width: 160, height: 90 },
+        frames: [{ row: 1, col: 2, time: '00:10' }],
+        visual: { mode: 'crop', mimeType: 'image/jpeg', base64: sampleB64 },
+      };
+    },
+  };
+
+  const mcp = createBiliMcpHandler({ bili: fakeBili, env: {}, createShortImageUrl });
+
+  // Default (includeImageUrls omitted/false): does NOT create short links or write KV
+  const gridDefaultRes = await (await mcp(new Request('https://bili.example.com/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'bili_read_video', arguments: { target: 'BV1gridtest01', visual: 'grid' } } }),
+  }))).json();
+  assert.equal(gridDefaultRes.result.content.length, 2);
+  assert.equal(gridDefaultRes.result.content[1].type, 'image');
+  assert.equal(storedUrls.length, 0);
+  assert.ok(!gridDefaultRes.result.content[0].text.includes('/media/img/'));
+
+  // Grid spritesheet with includeImageUrls=true -> text includes short link AND image attachment preserved
+  const gridRes = await (await mcp(new Request('https://bili.example.com/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bili_read_video', arguments: { target: 'BV1gridtest01', visual: 'grid', includeImageUrls: true } } }),
+  }))).json();
+  assert.equal(gridRes.result.content.length, 2);
+  assert.equal(gridRes.result.content[1].type, 'image');
+  assert.ok(gridRes.result.content[0].text.includes(`[雪碧图] ${storedUrls[0]} (30分钟有效`));
+
+  // Cover with includeImageUrls=true -> text includes short link
+  const coverRes = await (await mcp(new Request('https://bili.example.com/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'bili_read_video', arguments: { target: 'BV1covertest1', visual: 'cover', includeImageUrls: true } } }),
+  }))).json();
+  assert.ok(coverRes.result.content[0].text.includes(`[封面图] ${storedUrls[1]} (30分钟有效`));
+
+  // Cropped frame with includeImageUrls=true -> text includes short link
+  const cropRes = await (await mcp(new Request('https://bili.example.com/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bili_crop_video_frame', arguments: { target: 'BV1croptest01', row: 1, col: 2, includeImageUrls: true } } }),
+  }))).json();
+  assert.ok(cropRes.result.content[0].text.includes(`[裁剪图] ${storedUrls[2]} (30分钟有效)`));
+
+  // Serving /media/img/<token>?hl=zh-CN ignores extra query params and returns exact image bytes
+  const imgRes = await worker.fetch(new Request(`${storedUrls[0]}?hl=zh-CN`), { BILI_KV: kv });
+  assert.equal(imgRes.status, 200);
+  assert.equal(imgRes.headers.get('content-type'), 'image/jpeg');
+  assert.equal(imgRes.headers.get('content-disposition'), 'inline');
+  assert.deepEqual(Array.from(new Uint8Array(await imgRes.arrayBuffer())), Array.from(sampleBytes));
+
+  const headImgRes = await worker.fetch(new Request(storedUrls[0], { method: 'HEAD' }), { BILI_KV: kv });
+  assert.equal(headImgRes.status, 200);
+  assert.equal(headImgRes.headers.get('content-length'), String(sampleBytes.byteLength));
+
+  // Invalid / missing / expired tokens return 404
+  assert.equal((await worker.fetch(new Request('https://bili.example.com/media/img/bad'), { BILI_KV: kv })).status, 404);
+  assert.equal((await worker.fetch(new Request('https://bili.example.com/media/img/0123456789abcdef01234567'), { BILI_KV: kv })).status, 404);
+  await kv.put('img:deadbeefdeadbeefdeadbeef', JSON.stringify({ base64: sampleB64, mimeType: 'image/jpeg', expiresAtMs: Date.now() - 1000 }));
+  assert.equal((await worker.fetch(new Request('https://bili.example.com/media/img/deadbeefdeadbeefdeadbeef'), { BILI_KV: kv })).status, 404);
 }
 
 console.log('✅ All smoke tests passed!');

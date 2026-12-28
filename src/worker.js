@@ -6,6 +6,26 @@ import { createBiliFetch, createAudioTranscoder } from './proxy-fetch.js';
 import { createImageCropper } from './image-crop.js';
 import { buildWwwAuthenticateHeader, handleOAuthRequest, verifyOAuthAccessToken } from './oauth.js';
 
+const SHORT_IMAGE_TTL_SEC = 30 * 60; // 30 minutes
+const MAX_SHORT_IMAGE_B64_LEN_DEFAULT = 4_500_000; // ~3.37 MiB raw (covers bili-client 3 MiB spritesheet ceiling)
+const MAX_SHORT_IMAGE_B64_LEN_FIRESTORE = 750_000; // Fits under Firestore 1 MiB document limit
+const SAFE_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+
+function randomHex(byteLength = 12) {
+  const bytes = new Uint8Array(byteLength);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function decodeBase64ToBytes(b64) {
+  const binary = atob(String(b64 || ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
@@ -132,6 +152,42 @@ export default {
       }
     }
 
+    if (path.startsWith('/media/img/') && (request.method === 'GET' || request.method === 'HEAD')) {
+      const m = /^\/media\/img\/([a-f0-9]{16,64})$/.exec(path);
+      if (!m) {
+        return jsonResponse({ error: '图片链接无效' }, 404);
+      }
+      if (!env.BILI_KV) {
+        return jsonResponse({ error: '图片短链存储未配置' }, 503);
+      }
+      const raw = await env.BILI_KV.get(`img:${m[1]}`, 'text');
+      if (!raw) {
+        return jsonResponse({ error: '图片链接不存在或已过期' }, 404);
+      }
+      let rec;
+      try {
+        rec = JSON.parse(raw);
+      } catch {
+        return jsonResponse({ error: '图片数据损坏' }, 404);
+      }
+      if (!rec?.base64 || !Number.isFinite(rec.expiresAtMs) || Date.now() >= rec.expiresAtMs) {
+        return jsonResponse({ error: '图片链接已过期' }, 404);
+      }
+      const mimeType = SAFE_IMAGE_MIMES.has(rec.mimeType) ? rec.mimeType : 'image/jpeg';
+      const bytes = decodeBase64ToBytes(rec.base64);
+      return new Response(request.method === 'HEAD' ? null : bytes, {
+        status: 200,
+        headers: {
+          'content-type': mimeType,
+          'content-length': String(bytes.byteLength),
+          'content-disposition': 'inline',
+          'cache-control': 'private, no-store',
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
+        },
+      });
+    }
+
     if (path === '/media/audio' && request.method === 'GET') {
       const signingSecret = String(env.MCP_AUTH_TOKEN || '').trim();
       if (!signingSecret) {
@@ -186,7 +242,30 @@ export default {
         const sig = await hmacSign(signingSecret, `${bvid}:${cid}:${exp}`);
         return `${url.origin}/media/audio?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&exp=${exp}&sig=${sig}`;
       };
-      const handleMcp = createBiliMcpHandler({ bili, env, signAudioUrl });
+      const createShortImageUrl = async ({ base64, mimeType }) => {
+        if (!env.BILI_KV) return { shortUrlError: '图片存储未配置' };
+        const cleanB64 = String(base64);
+        const isFirestore = Boolean(env.__NODE_IMAGE_CROP) && String(env.STORAGE_MODE || 'firestore').trim().toLowerCase() !== 'memory';
+        const maxLen = isFirestore ? MAX_SHORT_IMAGE_B64_LEN_FIRESTORE : MAX_SHORT_IMAGE_B64_LEN_DEFAULT;
+        if (cleanB64.length > maxLen) {
+          return { shortUrlError: isFirestore ? '图片超过 Firestore 短链大小限制' : '图片超过短链大小限制' };
+        }
+        const safeMime = SAFE_IMAGE_MIMES.has(mimeType) ? mimeType : 'image/jpeg';
+        const expiresAtMs = Date.now() + SHORT_IMAGE_TTL_SEC * 1000;
+        // Let Netlify sweep expired keys without downloading the image payloads.
+        const token = expiresAtMs.toString(16).padStart(12, '0') + randomHex(12);
+        await env.BILI_KV.put(
+          `img:${token}`,
+          JSON.stringify({
+            base64: cleanB64,
+            mimeType: safeMime,
+            expiresAtMs,
+          }),
+          { expirationTtl: SHORT_IMAGE_TTL_SEC },
+        );
+        return { shortUrl: `${url.origin}/media/img/${token}` };
+      };
+      const handleMcp = createBiliMcpHandler({ bili, env, signAudioUrl, createShortImageUrl });
 
       try {
         return await handleMcp(request);

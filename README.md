@@ -73,6 +73,12 @@
 
 ## 手动部署步骤
 
+### 图片短链
+
+在 `bili_read_video`、`bili_crop_video_frame` 或 `bili_roam_pick` 中传入布尔值 `includeImageUrls: true`，即可为图片附件生成 30 分钟有效的短链。持有链接的人可以直接下载图片。默认关闭。图片超限或写入失败时，工具会说明原因并保留附件。Firestore 部署的单图 Base64 上限为 750,000 个字符。
+
+短链到期后立即拒绝访问。Cloudflare KV 按 TTL 清理，Netlify 在生产部署中每小时运行一次 `cleanup-images`。Cloud Run 用户请在首次部署或升级时运行下方的 Firestore 初始化脚本，为 KV 集合组的 `imageExpiresAt` 字段启用 TTL。自定义集合前缀或数据库时，运行脚本前请设置与服务一致的 `FIRESTORE_COLLECTION_PREFIX` 和 `FIRESTORE_DATABASE_ID`。Firestore 通常会在到期后 24 小时内删除文档。
+
 ### A. 手动部署到 Netlify
 
 ```bash

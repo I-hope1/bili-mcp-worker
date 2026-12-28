@@ -124,7 +124,11 @@ export function createFirestoreStores({
       };
       const ttlSec = Number(opts?.expirationTtl || 0);
       if (ttlSec > 0) {
-        fields.expiresAtMs = { integerValue: String(Date.now() + Math.floor(ttlSec * 1000)) };
+        const expiresAtMs = Date.now() + Math.floor(ttlSec * 1000);
+        fields.expiresAtMs = { integerValue: String(expiresAtMs) };
+        if (key.startsWith('img:')) {
+          fields.imageExpiresAt = { timestampValue: new Date(expiresAtMs).toISOString() };
+        }
       }
       const res = await fsFetch(docUrl, {
         method: 'PATCH',
@@ -269,10 +273,16 @@ export function createInMemoryStores() {
     },
     async put(key, value, opts = {}) {
       const ttlSec = Number(opts?.expirationTtl || 0);
-      kvMap.set(String(key), {
+      const rec = {
         value: String(value),
         expiresAtMs: ttlSec > 0 ? Date.now() + Math.floor(ttlSec * 1000) : 0,
-      });
+      };
+      kvMap.set(String(key), rec);
+      if (ttlSec > 0 && key.startsWith('img:')) {
+        setTimeout(() => {
+          if (kvMap.get(key) === rec) kvMap.delete(key);
+        }, ttlSec * 1000).unref();
+      }
     },
     async delete(key) {
       kvMap.delete(String(key));

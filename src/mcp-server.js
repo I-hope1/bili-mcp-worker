@@ -14,7 +14,7 @@ function parseAllowMids(env) {
   return list;
 }
 
-export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
+export function createBiliMcpHandler({ bili, env, signAudioUrl = null, createShortImageUrl = null }) {
   const ownerMid = String(env.BILI_OWNER_MID || '').trim();
   const dailyCommentLimit = Math.max(1, Math.min(Number(env.BILI_DAILY_COMMENT_LIMIT) || 50, 100));
   const hourlyCommentLimit = Math.max(1, Math.min(Number(env.BILI_HOURLY_COMMENT_LIMIT) || 10, 50));
@@ -87,6 +87,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           gridSheetCount: { type: 'integer', description: '本次返回几张雪碧图（1–3，默认 1；想一次看 2 张可传 2）' },
           trimBlackBars: { type: 'boolean', description: '是否自动裁掉短视频雪碧图末尾未使用的空白（黑边）行，保留有画面的行，默认 true（CF Workers 走 env.IMAGES、Netlify 走 Image CDN、Cloud Run 走 FFmpeg；未启用时自动回退原图）' },
           includeAudio: { type: 'boolean', description: '是否返回 B 站 DASH 纯音频流链接与所需请求头，默认 true' },
+          includeImageUrls: { type: 'boolean', description: '是否将雪碧图/封面图生成 30 分钟有效免 Referer 短链（/media/img/<id>），默认 false；需要把图发给用户直开、交给 Colab/脚本下载或当前客户端无法查看 MCP 图片附件时传 true' },
           maxSubtitleLines: { type: 'integer', description: '最多返回字幕行数，默认 80（传 0 跳过字幕，上限 1000）' },
           subtitleOffset: { type: 'integer', description: '字幕起始行偏移（从 0 开始，默认 0；长视频续读下一段字幕时传入上次返回的 nextOffset）' },
           subtitleStartSec: { type: 'number', description: '可选：按秒数直接定位字幕起始位置（例如传 600 从 10:00 开始读；仅在 subtitleOffset 为 0 时生效）' },
@@ -123,6 +124,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           spanCols: { type: 'integer', description: '横向跨度格数（1–4，默认 1；例如 1 裁单格 480×270，2 裁 2×2 区域 960×540）' },
           spanRows: { type: 'integer', description: '纵向跨度格数（1–4，默认 1）' },
           page: { type: 'integer', description: '分 P 页码（从 1 开始，默认 1）' },
+          includeImageUrls: { type: 'boolean', description: '是否将裁剪图/回退雪碧图生成 30 分钟有效免 Referer 短链（/media/img/<id>），默认 false；需要把图发给用户直开、交给 Colab/脚本下载或当前客户端无法查看 MCP 图片附件时传 true' },
         },
         required: ['target'],
       },
@@ -368,6 +370,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           keywords: { type: 'array', items: { type: 'string' }, description: '搜索关键词列表' },
           dailyMax: { type: 'integer', description: '每日最多选题次数，默认 5' },
           force: { type: 'boolean', description: '是否忽略时间窗口强制触发一次' },
+          includeImageUrls: { type: 'boolean', description: '是否为返回的雪碧图/封面图生成 30 分钟有效免 Referer 短链（/media/img/<id>），默认 false' },
         },
       },
       handler: async ({ keywords = ['AI', '科技'], dailyMax = 5, force = true } = {}) => {
@@ -466,6 +469,9 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unknown tool: ${name}` } };
       }
       try {
+        if (args.includeImageUrls !== undefined && typeof args.includeImageUrls !== 'boolean') {
+          throw new Error('includeImageUrls 必须是布尔值 true 或 false');
+        }
         const out = await tool.handler(args);
         if (out?.audio && typeof signAudioUrl === 'function' && out.bvid && out.cid) {
           const proxyUrl = await signAudioUrl({ bvid: out.bvid, cid: out.cid });
@@ -490,8 +496,17 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
             };
           }
         }
-        const stripVisualImages = (visualObj) => {
+        const stripVisualImages = async (visualObj) => {
           if (!visualObj || typeof visualObj !== 'object') return { sanitizedVisual: visualObj, attachments: [] };
+          const imageLink = async ({ base64, mimeType }) => {
+            if (args.includeImageUrls !== true) return {};
+            if (!createShortImageUrl) return { shortUrlError: '图片存储未配置' };
+            try {
+              return await createShortImageUrl({ base64, mimeType });
+            } catch {
+              return { shortUrlError: '图片存储写入失败' };
+            }
+          };
           if (Array.isArray(visualObj.images) && visualObj.images.length > 0) {
             const attachments = [];
             const cleanImages = [];
@@ -499,7 +514,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
               if (item?.base64 && item?.mimeType) {
                 attachments.push({ type: 'image', data: item.base64, mimeType: item.mimeType });
                 const { base64: _b, ...rest } = item;
-                cleanImages.push(rest);
+                cleanImages.push({ ...rest, ...await imageLink(item) });
               }
             }
             const { base64: _topB, mimeType: _topM, ...visualRest } = visualObj;
@@ -511,7 +526,7 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
           if (visualObj.base64 && visualObj.mimeType) {
             const { base64, mimeType, ...visualMeta } = visualObj;
             return {
-              sanitizedVisual: visualMeta,
+              sanitizedVisual: { ...visualMeta, ...await imageLink(visualObj) },
               attachments: [{ type: 'image', data: base64, mimeType }],
             };
           }
@@ -522,13 +537,13 @@ export function createBiliMcpHandler({ bili, env, signAudioUrl = null }) {
         let sanitizedOut = out;
         let imageAttachments = [];
         if (out?.visual) {
-          const { sanitizedVisual, attachments } = stripVisualImages(out.visual);
+          const { sanitizedVisual, attachments } = await stripVisualImages(out.visual);
           if (attachments.length > 0) {
             sanitizedOut = { ...out, visual: sanitizedVisual };
             imageAttachments = attachments;
           }
         } else if (out?.video?.visual) {
-          const { sanitizedVisual, attachments } = stripVisualImages(out.video.visual);
+          const { sanitizedVisual, attachments } = await stripVisualImages(out.video.visual);
           if (attachments.length > 0) {
             sanitizedOut = { ...out, video: { ...out.video, visual: sanitizedVisual } };
             imageAttachments = attachments;
