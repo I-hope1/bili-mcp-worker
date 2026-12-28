@@ -10,7 +10,7 @@
     "deploy": "wrangler deploy",
     "deploy:local": "wrangler deploy -c wrangler.local.toml",
     "deploy:cf": "npx wrangler d1 migrations apply BILI_DB --remote && npx wrangler deploy",
-    "test": "node scripts/smoke-test.mjs",
+    "test": "node scripts/smoke-test.mjs && node --test scripts/bili-review.test.mjs",
     "debug:check-fold": "node scripts/check-comment-fold.mjs"
   },
   "dependencies": {

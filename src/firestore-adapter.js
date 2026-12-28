@@ -9,6 +9,7 @@
  * (or `GOOGLE_ACCESS_TOKEN` / `GOOGLE_CLOUD_PROJECT` overrides for local testing).
  */
 
+import { compareAndUpdate } from './atomic-state.js';
 import { filterMemoryItems } from './memory-d1.js';
 
 const METADATA_BASE = 'http://metadata.google.internal/computeMetadata/v1';
@@ -94,7 +95,40 @@ export function createFirestoreStores({
     });
   }
 
+  async function conditionalPatch(url, fields, version) {
+    const query = version ? 'currentDocument.updateTime=' + encodeURIComponent(version) : 'currentDocument.exists=false';
+    const res = await fsFetch(url + '?' + query, {
+      method: 'PATCH',
+      body: JSON.stringify({ fields }),
+    });
+    if (res.ok) return true;
+    const msg = await res.text();
+    if (res.status === 409 || res.status === 412 ||
+        (res.status === 400 && msg.includes('FAILED_PRECONDITION'))) return false;
+    throw new Error(`Firestore 条件写入失败: HTTP ${res.status} ${msg.slice(0, 180)}`);
+  }
+
   const kv = {
+    async update(key, change) {
+      const url = `${await baseDocumentsUrl()}/${kvCollection}/${encodeDocId(key)}`;
+      return compareAndUpdate(
+        async () => {
+          const res = await fsFetch(url, { method: 'GET' });
+          if (res.status === 404) return { value: null };
+          if (!res.ok) throw new Error(`Firestore 读取配额失败: HTTP ${res.status}`);
+          const doc = await res.json();
+          if (!doc.updateTime) throw new Error('Firestore 缺少版本号');
+          return { value: doc.fields.value.stringValue, version: doc.updateTime };
+        },
+        (value, version) => conditionalPatch(url, {
+          key: { stringValue: key },
+          value: { stringValue: value },
+          updatedAt: { stringValue: nowIsoUtc() },
+        }, version),
+        change,
+      );
+    },
+
     async get(key) {
       const base = await baseDocumentsUrl();
       const docUrl = `${base}/${kvCollection}/${encodeDocId(key)}`;
@@ -161,31 +195,21 @@ export function createFirestoreStores({
       const cat = String(category || 'general').trim().slice(0, 64) || 'general';
       const tagStr = String(tags || '').trim().slice(0, 256);
 
-      const nowMs = Date.now();
-      const id = nowMs > lastMemId ? nowMs : lastMemId + 1;
-      lastMemId = id;
       const createdAt = nowIsoUtc();
-
       const base = await baseDocumentsUrl();
-      const docUrl = `${base}/${memCollection}/${id}`;
-      const res = await fsFetch(docUrl, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          fields: {
-            id: { integerValue: String(id) },
-            content: { stringValue: text },
-            category: { stringValue: cat },
-            tags: { stringValue: tagStr },
-            created_at: { stringValue: createdAt },
-            updated_at: { stringValue: createdAt },
-          },
-        }),
-      });
-      if (!res.ok) {
-        const msg = await res.text().catch(() => '');
-        throw new Error(`Firestore saveMemory 失败: HTTP ${res.status} ${msg.slice(0, 180)}`);
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const id = lastMemId = Math.max(Date.now(), lastMemId + 1);
+        const saved = await conditionalPatch(`${base}/${memCollection}/${id}`, {
+          id: { integerValue: String(id) },
+          content: { stringValue: text },
+          category: { stringValue: cat },
+          tags: { stringValue: tagStr },
+          created_at: { stringValue: createdAt },
+          updated_at: { stringValue: createdAt },
+        });
+        if (saved) return { id, content: text, category: cat, tags: tagStr, created_at: createdAt };
       }
-      return { id, content: text, category: cat, tags: tagStr, created_at: createdAt };
+      throw new Error('记忆 ID 冲突过多，请稍后重试');
     },
 
     async searchMemories({ keyword = '', category = 'all', limit = 20 } = {}) {

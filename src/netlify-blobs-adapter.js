@@ -6,6 +6,7 @@
  * - `db`: Memory-store-compatible `{ saveMemory, searchMemories, deleteMemory }`
  */
 
+import { compareAndUpdate, localUpdate } from './atomic-state.js';
 import { filterMemoryItems } from './memory-d1.js';
 
 const MEMORY_LEDGER_KEY = 'memories_ledger_v1.json';
@@ -17,6 +18,24 @@ function encodeBlobKey(key) {
 
 function nowIsoUtc() {
   return new Date().toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function updateBlob(store, key, change) {
+  if (!store.getWithMetadata) {
+    return localUpdate(store, () => store.get(key, { type: 'text' }), v => store.set(key, v), change);
+  }
+  return compareAndUpdate(
+    async () => {
+      const blob = await store.getWithMetadata(key, { type: 'text', consistency: 'strong' });
+      if (blob && !blob.etag) throw new Error('存储未返回 ETag');
+      return { value: blob?.data, version: blob?.etag };
+    },
+    async (value, etag) => {
+      const result = await store.set(key, value, etag ? { onlyIfMatch: etag } : { onlyIfNew: true });
+      return result.modified;
+    },
+    change,
+  );
 }
 
 export function createNetlifyBlobsStores({ kvStore, memStore }) {
@@ -54,31 +73,26 @@ export function createNetlifyBlobsStores({ kvStore, memStore }) {
       await kvStore.set(blobKey, JSON.stringify(payload));
     },
 
+    async update(key, change) {
+      const raw = await updateBlob(kvStore, encodeBlobKey(key), current => {
+        const value = change(current ? JSON.parse(current).value ?? current : null);
+        if (value !== undefined) return JSON.stringify({ value, updatedAt: nowIsoUtc() });
+      });
+      if (raw !== undefined) return JSON.parse(raw).value;
+    },
+
     async delete(key) {
       await kvStore.delete(encodeBlobKey(key));
     },
   };
 
-  async function readLedger() {
-    const raw = await memStore.get(MEMORY_LEDGER_KEY, { type: 'text' });
-    if (!raw) return { nextId: 1, items: [] };
-    try {
-      const parsed = JSON.parse(raw);
-      const items = Array.isArray(parsed?.items) ? parsed.items : [];
-      const maxId = items.reduce((m, it) => Math.max(m, Number(it?.id || 0)), 0);
-      const nextId = Math.max(Number(parsed?.nextId || 1), maxId + 1);
-      return { nextId, items };
-    } catch {
-      return { nextId: 1, items: [] };
-    }
-  }
-
-  async function writeLedger(ledger) {
-    const trimmed = {
-      nextId: ledger.nextId,
-      items: ledger.items.slice(0, MAX_STORED_MEMORIES),
-    };
-    await memStore.set(MEMORY_LEDGER_KEY, JSON.stringify(trimmed));
+  function parseLedger(raw) {
+    if (raw == null) return { nextId: 1, items: [] };
+    const ledger = JSON.parse(raw);
+    if (!Array.isArray(ledger?.items)) throw new Error('记忆账本格式异常，停止写入');
+    const maxId = ledger.items.reduce((m, it) => Math.max(m, Number(it.id)), 0);
+    ledger.nextId = Math.max(Number(ledger.nextId || 1), maxId + 1);
+    return ledger;
   }
 
   const db = {
@@ -88,21 +102,18 @@ export function createNetlifyBlobsStores({ kvStore, memStore }) {
       const cat = String(category || 'general').trim().slice(0, 64) || 'general';
       const tagStr = String(tags || '').trim().slice(0, 256);
 
-      const ledger = await readLedger();
-      const item = {
-        id: ledger.nextId++,
-        content: text,
-        category: cat,
-        tags: tagStr,
-        created_at: nowIsoUtc(),
-      };
-      ledger.items.unshift(item);
-      await writeLedger(ledger);
-      return item;
+      const created_at = nowIsoUtc();
+      const saved = await updateBlob(memStore, MEMORY_LEDGER_KEY, raw => {
+        const ledger = parseLedger(raw);
+        ledger.items.unshift({ id: ledger.nextId++, content: text, category: cat, tags: tagStr, created_at });
+        ledger.items = ledger.items.slice(0, MAX_STORED_MEMORIES);
+        return JSON.stringify(ledger);
+      });
+      return JSON.parse(saved).items[0];
     },
 
     async searchMemories({ keyword = '', category = 'all', limit = 20 } = {}) {
-      const ledger = await readLedger();
+      const ledger = parseLedger(await memStore.get(MEMORY_LEDGER_KEY, { type: 'text' }));
       return filterMemoryItems(ledger.items, { keyword, category, limit });
     },
 
@@ -111,12 +122,14 @@ export function createNetlifyBlobsStores({ kvStore, memStore }) {
       if (!Number.isInteger(numId) || numId <= 0) {
         throw new Error('无效的记忆 ID');
       }
-      const ledger = await readLedger();
-      const idx = ledger.items.findIndex((m) => Number(m.id) === numId);
-      if (idx < 0) return { deleted: false, id: numId };
-      ledger.items.splice(idx, 1);
-      await writeLedger(ledger);
-      return { deleted: true, id: numId };
+      const saved = await updateBlob(memStore, MEMORY_LEDGER_KEY, raw => {
+        const ledger = parseLedger(raw);
+        const idx = ledger.items.findIndex(m => Number(m.id) === numId);
+        if (idx < 0) return;
+        ledger.items.splice(idx, 1);
+        return JSON.stringify(ledger);
+      });
+      return { deleted: saved !== undefined, id: numId };
     },
   };
 

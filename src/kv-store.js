@@ -1,3 +1,4 @@
+import { d1State, localUpdate } from './atomic-state.js';
 import { createMemoryStateStore } from './bili/bili-client.js';
 
 const STATE_KEYS = [
@@ -97,7 +98,7 @@ function mergeQuotaValue(key, remoteText, localText) {
   if (!remote || !local) return localText;
 
   if (key === 'bili-quota.json') {
-    const merged = { ...local };
+    const merged = { ...local, lastCommentAt: Math.max(remote.lastCommentAt || 0, local.lastCommentAt || 0) };
     const rDate = String(remote.date || '');
     const lDate = String(local.date || '');
     if (rDate === lDate) {
@@ -151,7 +152,7 @@ const MERGE_ON_FLUSH_KEYS = new Set([
  * store for the duration of a single request, decrypting secrets on load and
  * re-encrypting/merging dirty keys on flush.
  */
-export async function createKvBackedStateStore(kv, { encryptionSecret = '' } = {}) {
+export async function createKvBackedStateStore(kv, { encryptionSecret = '', db = null } = {}) {
   const aesKey = await deriveAesKey(encryptionSecret);
   const initial = {};
   if (kv) {
@@ -172,7 +173,23 @@ export async function createKvBackedStateStore(kv, { encryptionSecret = '' } = {
     }
   }
 
+  // Workers KV cannot compare versions. D1 becomes authoritative for each
+  // migrated counter; the original KV entries only seed the first write.
+  const d1 = db?.prepare ? d1State(db) : null;
+  if (d1) Object.assign(initial, await d1.load());
   const store = createMemoryStateStore(initial);
+  store.updateJson = async (key, change) => {
+    const calculate = raw => JSON.stringify(change(raw == null ? {} : JSON.parse(raw)));
+    let text;
+    if (d1) text = await d1.update(key, initial[key], calculate);
+    else if (kv?.update) text = await kv.update(key, calculate);
+    else if (kv && !kv.list) {
+      text = await localUpdate(kv, () => kv.get(key), v => kv.put(key, v), calculate);
+    } else throw new Error('未配置可原子更新的存储，请检查 BILI_DB');
+    if (text === undefined) return;
+    store.acceptText(key, text);
+    return JSON.parse(text);
+  };
   const baseDelete = store.deleteKey;
   const deleted = new Set();
 

@@ -106,7 +106,7 @@ export default {
         return jsonResponse({ error: 'Unauthorized: 请通过 Authorization: Bearer 提供有效的 MCP_AUTH_TOKEN' }, 401);
       }
 
-      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
+      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN, db: env.BILI_DB });
       const bili = createBiliClient({
         storage: store,
         fetchImpl: createBiliFetch(env),
@@ -229,7 +229,7 @@ export default {
         });
       }
 
-      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
+      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN, db: env.BILI_DB });
       const bili = createBiliClient({
         storage: store,
         fetchImpl: createBiliFetch(env),

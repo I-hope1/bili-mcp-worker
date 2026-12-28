@@ -35,6 +35,16 @@ export function createMemoryStateStore(initial = {}) {
       const v = map.get(key);
       return typeof v === 'string' ? v : fallback;
     },
+    // Already persisted by a conditional write. A later flush must never replay it.
+    acceptText(key, text) {
+      map.set(key, text);
+      dirty.delete(key);
+    },
+    updateJson(key, change) {
+      const next = change(this.getJson(key, {}));
+      if (next !== undefined) this.setJson(key, next);
+      return next;
+    },
     setText(key, text) {
       map.set(key, String(text));
       dirty.add(key);
@@ -420,7 +430,7 @@ function normalizeDmRow(row) {
     key,
     seq: /^\d+$/.test(seq) ? seq : '',
     ts,
-    timeText: ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false }) : '',
+    timeText: ts > 0 ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) : '',
     sender,
     type,
     text: String(text || '').trim(),
@@ -1000,7 +1010,12 @@ export function createBiliClient({
       if (elapsed < gapMs) {
         await new Promise((r) => setTimeout(r, gapMs - elapsed));
       }
-      lastLikeAt = now();
+      const slot = await storage.updateJson('bili-like-slot.json', current => {
+        const at = now();
+        if (at - (current.at || 0) < gapMs) throw new Error('点赞冷却中，请稍后再试');
+        return { at };
+      });
+      lastLikeAt = slot.at;
       persistRuntimeState();
     });
     likeChain = step.catch(() => {});
@@ -1025,26 +1040,11 @@ export function createBiliClient({
     };
   }
 
-  function incrementLikeQuota(kind) {
-    const st = getLikeQuotaState();
-    if (kind === 'video') {
-      atomicWriteSecretJson(storage, videoLikeQuotaFile(), {
-        daily: { date: st.bj.date, count: st.videoDailyUsed + 1 },
-        hourly: { hourKey: st.bj.hourKey, count: st.videoHourlyUsed + 1 },
-      });
-    } else if (kind === 'comment') {
-      atomicWriteSecretJson(storage, commentLikeQuotaFile(), {
-        daily: { date: st.bj.date, count: st.commentDailyUsed + 1 },
-        hourly: { hourKey: st.bj.hourKey, count: st.commentHourlyUsed + 1 },
-      });
-    }
-  }
-
   // ── 状态与互关体检 ─────────────────────────────────────────────────────────
-  function getTodayQuota(dailyLimit = 50, hourlyLimit = 10) {
+  function getTodayQuota(dailyLimit = 50, hourlyLimit = 10, current) {
     const bj = getBeijingTimeInfo();
     const today = bj.date;
-    const q = readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0, lastCommentAt: 0 });
+    const q = current ?? readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0, lastCommentAt: 0 });
     const used = q?.date === today ? (Number(q.comments) || 0) : 0;
     const hourlyUsed = q?.hourKey === bj.hourKey ? (Number(q.hourlyComments) || 0) : 0;
     const lastCommentAt = Number(q?.lastCommentAt) || 0;
@@ -1059,21 +1059,61 @@ export function createBiliClient({
     };
   }
 
-  function incrementCommentQuota() {
-    const bj = getBeijingTimeInfo();
-    const today = bj.date;
-    const currentNow = now();
-    const q = readJsonSafe(storage, quotaFile(), { date: today, comments: 0, hourKey: bj.hourKey, hourlyComments: 0, lastCommentAt: 0 });
-    const used = q?.date === today ? (Number(q.comments) || 0) : 0;
-    const hourlyUsed = q?.hourKey === bj.hourKey ? (Number(q.hourlyComments) || 0) : 0;
-    atomicWriteSecretJson(storage, quotaFile(), {
-      date: today,
-      comments: used + 1,
-      hourKey: bj.hourKey,
-      hourlyComments: hourlyUsed + 1,
-      lastCommentAt: currentNow,
-      updatedAt: new Date(currentNow).toISOString(),
+  function checkCommentQuota(quota, dailyLimit, hourlyLimit, cooldownSec) {
+    if (hourlyLimit <= 0 || quota.commentsHourlyUsed >= hourlyLimit) {
+      throw new Error(`已达本小时 B 站评论发送上限（${quota.commentsHourlyUsed}/${hourlyLimit}），已拦截发送`);
+    }
+    if (dailyLimit <= 0 || quota.commentsUsed >= dailyLimit) {
+      throw new Error(`已达今日 B 站评论发送上限（${quota.commentsUsed}/${dailyLimit}），已拦截发送`);
+    }
+    if (cooldownSec > 0 && quota.lastCommentAt > 0) {
+      const elapsedMs = now() - quota.lastCommentAt;
+      const cooldownMs = cooldownSec * 1000;
+      if (elapsedMs < cooldownMs) {
+        const waitSec = Math.ceil((cooldownMs - elapsedMs) / 1000);
+        throw new Error(`评论冷却中：距上次发表评论仅过去 ${Math.floor(elapsedMs / 1000)} 秒，需至少间隔 ${cooldownSec} 秒（请等待约 ${waitSec} 秒后再试）`);
+      }
+    }
+  }
+
+  // Reserve before dispatch. A network error can mean the POST already succeeded:
+  // keep that reservation, and only refund an explicit rejection of our own write.
+  async function postWithQuota(key, reserve, url, headers, body) {
+    const reservationId = crypto.randomUUID();
+    let previous;
+    const reserved = await storage.updateJson(key, current => {
+      if (getBeijingTimeInfo().isQuietHours) throw new Error('已进入夜间静默时段');
+      previous = current;
+      return { ...reserve(current), reservationId };
     });
+    const res = await fetchImpl(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(20_000) });
+    const j = await readResponseExactJson(res).catch(() => ({}));
+    const limited = res.status === 412 || res.status === 429;
+    const alreadyLiked = key === videoLikeQuotaFile() && j?.code === 65006;
+    if (limited || (typeof j?.code === 'number' && j.code !== 0 && !alreadyLiked)) {
+      await storage.updateJson(key, current => current.reservationId === reservationId ? previous : undefined);
+    }
+    if (limited) {
+      const mins = recordBan(`HTTP ${res.status}`);
+      throw new Error(`触发 B 站限流（HTTP ${res.status}），已自动熔断 ${mins} 分钟`);
+    }
+    return { res, j, reserved };
+  }
+
+  async function postLike(key, url, headers, form, hourlyLimit, dailyLimit) {
+    await likeThrottle();
+    const { res, j, reserved } = await postWithQuota(key, current => {
+      const { date, hourKey } = getBeijingTimeInfo();
+      const daily = current.daily?.date === date ? Number(current.daily.count) : 0;
+      const hourly = current.hourly?.hourKey === hourKey ? Number(current.hourly.count) : 0;
+      if (hourly >= hourlyLimit || daily >= dailyLimit) throw new Error('已达点赞配额上限');
+      return { daily: { date, count: daily + 1 }, hourly: { hourKey, count: hourly + 1 } };
+    }, url, headers, form.toString());
+    const alreadyLiked = key === videoLikeQuotaFile() && j?.code === 65006;
+    if (!res.ok || (j?.code !== 0 && !alreadyLiked)) {
+      throw new Error(`点赞失败：${j?.message || `HTTP ${res.status} code=${j?.code}`}`);
+    }
+    return { alreadyLiked, hourlyUsed: reserved.hourly.count, hourlyLimit, dailyUsed: reserved.daily.count, dailyLimit };
   }
 
   async function checkRelation(targetMid) {
@@ -1101,7 +1141,7 @@ export function createBiliClient({
     const banLeftMin = banState.until > now() ? Math.ceil((banState.until - now()) / 60_000) : 0;
     const quota = getTodayQuota(dailyCommentLimit);
     const resolvedFfmpeg = '';
-    const todayStr = new Date(now()).toLocaleDateString('sv-SE');
+    const todayStr = getBeijingTimeInfo().date;
     const roamStore = readJsonSafe(storage, roamFile(), { date: todayStr, count: 0, seenBvids: [] }) || {};
     const roamUsedToday = roamStore.date === todayStr ? (Number(roamStore.count) || 0) : 0;
     const capabilities = {
@@ -1129,12 +1169,13 @@ export function createBiliClient({
       level: cred.level || 0,
       savedAt: cred.savedAt || '',
     };
-    let onlineValid = true;
+    let onlineValid = null;
     let onlineError = '';
 
     if (verifyOnline || !account.mid || !account.uname) {
       const nav = await getNav({ cred, force: verifyOnline });
       if (nav?.code === 0 && nav?.data?.isLogin) {
+        onlineValid = true;
         account = {
           mid: String(nav.data.mid),
           uname: String(nav.data.uname ?? ''),
@@ -1144,7 +1185,7 @@ export function createBiliClient({
           vipLabel: String(nav.data.vip_label?.text ?? ''),
           savedAt: cred.savedAt || '',
         };
-      } else if (nav?.code === -101) {
+      } else if (nav?.code === -101 || nav?.data?.isLogin === false) {
         onlineValid = false;
         onlineError = 'B站 Cookie 已过期，请重新扫码登录';
       } else if (nav?.code && nav.code !== 0) {
@@ -1158,7 +1199,7 @@ export function createBiliClient({
     }
 
     return {
-      loggedIn: onlineValid && Boolean(account.mid),
+      loggedIn: onlineValid !== false && Boolean(account.mid),
       onlineValid,
       onlineError,
       credentials: {
@@ -1697,7 +1738,7 @@ export function createBiliClient({
   }
 
   async function getDanmaku(rawInput, {
-    page = 1,
+    page,
     startSec = null,
     endSec = null,
     keyword = '',
@@ -1723,8 +1764,9 @@ export function createBiliClient({
     const d = viewRes.data;
     const bvid = String(d.bvid || idObj.bvid || '');
     const pages = Array.isArray(d.pages) ? d.pages : [];
-    const pageNum = Math.max(1, Math.trunc(Number(page) || 1));
-    const pageObj = pages[pageNum - 1] || pages[0] || null;
+    const desired = parseBoundedInt(page, idObj.page || 1, 1, 9999);
+    const pageObj = pages.find(p => Number(p.page) === desired) || pages[0] || null;
+    const pageNum = Number(pageObj?.page || 1);
     const cid = String(pageObj?.cid || d.cid || '');
     if (!cid) {
       throw new Error('未获取到该视频的弹幕 cid');
@@ -1852,6 +1894,7 @@ export function createBiliClient({
         favorite: Number(d.stat?.favorite ?? 0),
         share: Number(d.stat?.share ?? 0),
       },
+      totalPages: pagesArr.length,
       pages: pagesArr
         .slice(0, 20)
         .map((p) => ({ page: p.page, cid: String(p.cid), part: String(p.part ?? ''), duration: p.duration })),
@@ -2116,10 +2159,10 @@ export function createBiliClient({
     col = null,
     spanCols = 1,
     spanRows = 1,
-    page = 1,
+    page,
   } = {}) {
     const v = await readVideo(rawTarget, {
-      page: parseBoundedInt(page, 1, 1, 500),
+      page: parseBoundedInt(page, 0, 1, 9999),
       includeSubtitles: false,
       includeComments: false,
       includeDanmaku: false,
@@ -2640,15 +2683,18 @@ export function createBiliClient({
   async function getInbox({ kind = 'all', limit = 15 } = {}) {
     const cred = loadStoredCred();
     if (!cred) throw new BiliAuthError('尚未连接 B 站账号，请先在控制台「B站接入」页扫码登录');
-    const kinds = kind === 'reply' ? ['reply'] : kind === 'at' ? ['at'] : ['reply', 'at'];
+    const kinds = kind === 'all' ? ['reply', 'at', 'like'] : [kind];
+    if (!kinds.every(k => ['reply', 'at', 'like'].includes(k))) throw new Error('未知通知类型');
     const items = [];
     for (const k of kinds) {
       const res = await apiGetJson(`${API_ORIGIN}/x/msgfeed/${k}?platform=web&build=0&mobi_app=web`, { cred });
       if (res?.code !== 0) {
         throw new Error(`读取收件箱(${k})失败：${res?.message || `code=${res?.code}`}`);
       }
-      const arr = Array.isArray(res?.data?.items) ? res.data.items : [];
-      for (const it of arr) {
+      const rows = k === 'like' ? res.data?.total?.items ?? res.data?.items : res.data?.items;
+      for (const it of Array.isArray(rows) ? rows : []) {
+        const user = it.user ?? it.users?.[0];
+        const ts = Number(it.reply_time ?? it.at_time ?? it.like_time ?? 0);
         const uri = String(it.item?.native_uri || it.item?.uri || '');
         let rootId = String(it.item?.root_id ?? '');
         if ((!rootId || rootId === '0') && k === 'at' && uri.includes('?')) {
@@ -2658,10 +2704,12 @@ export function createBiliClient({
         }
         const oid = String(it.item?.subject_id ?? '');
         const parent = String(it.item?.source_id ?? '');
-        const mid = String(it.user?.mid ?? '');
+        const mid = String(user?.mid ?? '');
         const businessId = Number(it.item?.business_id ?? 1);
         let content = String(it.item?.source_content ?? '').trim().slice(0, 400);
-        if (!content && oid && mid) {
+        if (k === 'like') {
+          content = [it.item?.business || '点赞', content].filter(Boolean).join(' · ');
+        } else if (!content && oid && mid) {
           try {
             content = await resolveCommentTextFromThread({ cred, businessId, oid, root: rootId, parent, mid });
           } catch {}
@@ -2669,12 +2717,12 @@ export function createBiliClient({
         items.push({
           kind: k,
           id: String(it.id ?? ''),
-          ts: Number(it.reply_time ?? it.at_time ?? 0),
-          timeText: (it.reply_time || it.at_time)
-            ? new Date(Number(it.reply_time || it.at_time) * 1000).toLocaleString('zh-CN', { hour12: false })
+          ts,
+          timeText: ts
+            ? new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' })
             : '',
           mid,
-          uname: String(it.user?.nickname ?? ''),
+          uname: String(user?.nickname ?? user?.name ?? ''),
           content: content || '（请回读原帖评论楼层查看详情）',
           targetTitle: String(it.item?.title ?? '').trim().slice(0, 160),
           businessId,
@@ -3045,20 +3093,7 @@ export function createBiliClient({
     if (msg.length > 1000) throw new Error(`评论长度不能超过 1000 字（当前 ${msg.length} 字）`);
 
     const quota = getTodayQuota(dailyLimit, hourlyLimit);
-    if (hourlyLimit <= 0 || quota.commentsHourlyUsed >= hourlyLimit) {
-      throw new Error(`已达本小时 B 站评论发送上限（${quota.commentsHourlyUsed}/${hourlyLimit}），已拦截发送`);
-    }
-    if (dailyLimit <= 0 || quota.commentsUsed >= dailyLimit) {
-      throw new Error(`已达今日 B 站评论发送上限（${quota.commentsUsed}/${dailyLimit}），已拦截发送`);
-    }
-    if (cooldownSec > 0 && quota.lastCommentAt > 0) {
-      const elapsedMs = now() - quota.lastCommentAt;
-      const cooldownMs = cooldownSec * 1000;
-      if (elapsedMs >= 0 && elapsedMs < cooldownMs) {
-        const waitSec = Math.ceil((cooldownMs - elapsedMs) / 1000);
-        throw new Error(`评论冷却中：距上次发表评论仅过去 ${Math.floor(elapsedMs / 1000)} 秒，需至少间隔 ${cooldownSec} 秒（请等待约 ${waitSec} 秒后再试）`);
-      }
-    }
+    checkCommentQuota(quota, dailyLimit, hourlyLimit, cooldownSec);
 
     const cred = loadStoredCred();
     if (!cred) throw new BiliAuthError('尚未连接 B 站账号，请先扫码登录');
@@ -3124,31 +3159,30 @@ export function createBiliClient({
     };
 
     await throttle();
-    const res = await fetchImpl(postUrl, {
-      method: 'POST',
-      headers,
-      body: new URLSearchParams(params).toString(),
-      signal: AbortSignal.timeout(20_000),
-    });
-    const j = await readResponseExactJson(res).catch(() => ({}));
+    const { res, j, reserved } = await postWithQuota(quotaFile(), current => {
+      const latest = getTodayQuota(dailyLimit, hourlyLimit, current);
+      checkCommentQuota(latest, dailyLimit, hourlyLimit, cooldownSec);
+      const at = now();
+      return {
+        date: latest.date, comments: latest.commentsUsed + 1,
+        hourKey: latest.hourKey, hourlyComments: latest.commentsHourlyUsed + 1,
+        lastCommentAt: at, updatedAt: new Date(at).toISOString(),
+      };
+    }, postUrl, headers, new URLSearchParams(params).toString());
     if (!res.ok || j?.code !== 0) {
       throw new Error(`评论发送失败：${j?.message || `HTTP ${res.status} code=${j?.code}`}`);
     }
     const rpid = String(j?.data?.rpid_str ?? j?.data?.rpid ?? '');
-    incrementCommentQuota();
-    // Return the post-send quota snapshot so the MCP receipt can show real numbers
-    // instead of falling back to "?/?" placeholders.
-    const quotaAfter = getTodayQuota(dailyLimit, hourlyLimit);
     return {
       ok: true,
       rpid,
       oid: resolvedOid,
       bvid: resolvedBvid,
       url: resolvedBvid && rpid ? `https://www.bilibili.com/video/${resolvedBvid}/#reply${rpid}` : '',
-      commentsUsed: quotaAfter.commentsUsed,
-      commentsLimit: quotaAfter.commentsLimit,
-      commentsHourlyUsed: quotaAfter.commentsHourlyUsed,
-      commentsHourlyLimit: quotaAfter.commentsHourlyLimit,
+      commentsUsed: reserved.comments,
+      commentsLimit: dailyLimit,
+      commentsHourlyUsed: reserved.hourlyComments,
+      commentsHourlyLimit: hourlyLimit,
     };
   }
 
@@ -3212,7 +3246,7 @@ export function createBiliClient({
         if (allowSet.size > 0) {
           const inbox = await getInbox({ kind: 'all', limit: 15 });
           const selfMid = cred.mid || '';
-          const relevant = inbox.items.filter((it) => it.mid && it.mid !== selfMid && allowSet.has(it.mid));
+          const relevant = inbox.items.filter((it) => it.kind !== 'like' && it.mid && it.mid !== selfMid && allowSet.has(it.mid));
           if (!cursors.inbox.initialized) {
             const maxTs = relevant.reduce((acc, it) => Math.max(acc, it.ts), 0);
             cursors.inbox = {
@@ -3260,7 +3294,7 @@ export function createBiliClient({
     if (!force && !cfg.roamEnabled) {
       return { triggered: false, reason: 'roam_disabled' };
     }
-    if (!force && cfg.roamDailyMax <= 0) {
+    if (cfg.roamDailyMax <= 0) {
       return { triggered: false, reason: 'daily_max_zero' };
     }
     const nowDate = new Date(now());
@@ -3276,7 +3310,7 @@ export function createBiliClient({
       seenBvids: [],
     };
     const usedToday = store.date === todayStr ? (Number(store.count) || 0) : 0;
-    if (!force && usedToday >= cfg.roamDailyMax) {
+    if (usedToday >= cfg.roamDailyMax) {
       return { triggered: false, reason: 'daily_quota_reached' };
     }
     if (banState.until > now()) {
@@ -3307,21 +3341,22 @@ export function createBiliClient({
       maxComments: 8,
     });
 
-    const nextSeen = [...seenSet, chosen.bvid].slice(-300);
-    atomicWriteSecretJson(storage, roamFile(), {
-      date: todayStr,
-      count: usedToday + 1,
-      lastRoamAt: nowDate.toISOString(),
-      lastBvid: chosen.bvid,
-      seenBvids: nextSeen,
+    // Recheck after the slow video fetch. Only the winning request returns the pick.
+    let reason;
+    const saved = await storage.updateJson(roamFile(), current => {
+      const bjNow = getBeijingTimeInfo();
+      const count = current.date === bjNow.date ? Number(current.count) || 0 : 0;
+      const seen = Array.isArray(current.seenBvids) ? current.seenBvids : [];
+      if (bjNow.isQuietHours) reason = 'outside_window';
+      else if (count >= cfg.roamDailyMax) reason = 'daily_quota_reached';
+      else if (seen.includes(chosen.bvid)) reason = 'no_fresh_candidates';
+      else return {
+        date: bjNow.date, count: count + 1, lastRoamAt: new Date(now()).toISOString(),
+        lastBvid: chosen.bvid, seenBvids: [...seen, chosen.bvid].slice(-300),
+      };
     });
-
-    return {
-      triggered: true,
-      keyword: pickedKw,
-      video: detail,
-      roamUsedToday: usedToday + 1,
-    };
+    if (!saved) return { triggered: false, reason, keyword: pickedKw };
+    return { triggered: true, keyword: pickedKw, video: detail, roamUsedToday: saved.count };
   }
 
   async function likeVideo({ target = '', bvid = '', hourlyLimit = 3, dailyLimit = 25 } = {}) {
@@ -3347,7 +3382,6 @@ export function createBiliClient({
       throw new Error('缺少有效视频 BV 号或 av 号');
     }
 
-    await likeThrottle(3000);
     await throttle();
     const headers = await buildHeaders(cred, resolvedBvid ? `https://www.bilibili.com/zh-Hans/video/${resolvedBvid}/` : 'https://www.bilibili.com/zh-Hans');
     headers.origin = 'https://www.bilibili.com';
@@ -3356,31 +3390,9 @@ export function createBiliClient({
     if (resolvedBvid) form.set('bvid', resolvedBvid);
     else form.set('aid', resolvedAid);
 
-    const res = await fetchImpl(withWebIQuery(`${API_ORIGIN}/x/web-interface/archive/like`), {
-      method: 'POST',
-      headers,
-      body: form.toString(),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (res.status === 412 || res.status === 429) {
-      const mins = recordBan(`HTTP ${res.status}`);
-      throw new Error(`触发 B 站限流（HTTP ${res.status}），已自动熔断 ${mins} 分钟`);
-    }
-    const j = await readResponseExactJson(res).catch(() => ({}));
-    if (j?.code !== 0 && j?.code !== 65006) {
-      throw new Error(`视频点赞失败：${j?.message || `code=${j?.code}`}`);
-    }
-    incrementLikeQuota('video');
-    return {
-      ok: true,
-      bvid: resolvedBvid,
-      aid: resolvedAid,
-      alreadyLiked: j?.code === 65006,
-      hourlyUsed: st.videoHourlyUsed + 1,
-      hourlyLimit: st.videoHourlyLimit,
-      dailyUsed: st.videoDailyUsed + 1,
-      dailyLimit: st.videoDailyLimit,
-    };
+    const receipt = await postLike(videoLikeQuotaFile(), withWebIQuery(`${API_ORIGIN}/x/web-interface/archive/like`),
+      headers, form, st.videoHourlyLimit, st.videoDailyLimit);
+    return { ok: true, bvid: resolvedBvid, aid: resolvedAid, ...receipt };
   }
 
   async function likeComment({ target = '', oid = '', rpid = '', type = 1, hourlyLimit = 5, dailyLimit = 40 } = {}) {
@@ -3408,7 +3420,6 @@ export function createBiliClient({
       throw new Error('缺少视频 aid 或 BV 号以解析评论区 oid');
     }
 
-    await likeThrottle(3000);
     await throttle();
     const headers = await buildHeaders(cred, 'https://www.bilibili.com/zh-Hans');
     headers.origin = 'https://www.bilibili.com';
@@ -3422,30 +3433,9 @@ export function createBiliClient({
       statistics: JSON.stringify({ appId: 182, platform: 5 }),
     });
 
-    const res = await fetchImpl(withWebIQuery(`${API_ORIGIN}/x/v2/reply/action`), {
-      method: 'POST',
-      headers,
-      body: form.toString(),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (res.status === 412 || res.status === 429) {
-      const mins = recordBan(`HTTP ${res.status}`);
-      throw new Error(`触发 B 站限流（HTTP ${res.status}），已自动熔断 ${mins} 分钟`);
-    }
-    const j = await readResponseExactJson(res).catch(() => ({}));
-    if (j?.code !== 0) {
-      throw new Error(`评论点赞失败：${j?.message || `code=${j?.code}`}`);
-    }
-    incrementLikeQuota('comment');
-    return {
-      ok: true,
-      oid: resolvedOid,
-      rpid: cleanRpid,
-      hourlyUsed: st.commentHourlyUsed + 1,
-      hourlyLimit: st.commentHourlyLimit,
-      dailyUsed: st.commentDailyUsed + 1,
-      dailyLimit: st.commentDailyLimit,
-    };
+    const receipt = await postLike(commentLikeQuotaFile(), withWebIQuery(`${API_ORIGIN}/x/v2/reply/action`),
+      headers, form, st.commentHourlyLimit, st.commentDailyLimit);
+    return { ok: true, oid: resolvedOid, rpid: cleanRpid, ...receipt };
   }
 
   async function getUserProfile(target) {
