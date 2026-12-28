@@ -14,8 +14,9 @@
  */
 
 const DIRECT_MEDIA_HOST_RE = /(?:(?:^|\.)(?:hdslb\.com|bilivideo\.com|bilivideo\.cn|biliimg\.com)|^upos-[a-z0-9-]+\.akamaized\.net)$/i;
-const DIRECT_MEDIA_FALLBACK_STATUSES = new Set([403, 412, 429, 500, 502, 503, 504]);
-const READ_PROXY_FALLBACK_STATUSES = new Set([412, 429, 502, 503, 504]);
+const DIRECT_MEDIA_FALLBACK_STATUSES = new Set([403, 412, 429, 500, 502, 503, 504, 520, 522, 524]);
+const READ_PROXY_FALLBACK_STATUSES = new Set([412, 429, 502, 503, 504, 520, 522, 524]);
+const SINGLE_PROXY_RETRY_STATUSES = new Set([502, 503, 504, 520, 522, 524]);
 
 function isDirectMediaUrl(urlStr) {
   try {
@@ -192,7 +193,7 @@ export function createBiliFetch(env = {}, baseFetchImpl = null) {
           baseHeaders,
           init,
         });
-        if (canRetry && attempt + 1 < maxAttempts && (res.status === 502 || res.status === 503 || res.status === 504)) {
+        if (canRetry && attempt + 1 < maxAttempts && SINGLE_PROXY_RETRY_STATUSES.has(res.status)) {
           try { await res.body?.cancel(); } catch {}
           await new Promise((r) => setTimeout(r, 250));
           continue;

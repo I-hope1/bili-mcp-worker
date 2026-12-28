@@ -135,7 +135,13 @@ export default {
 
         if (path === '/api/cookie' && request.method === 'POST') {
           const body = await request.json().catch(() => ({}));
-          const account = await bili.loginWithCookie(body.cookie || body);
+          const gaiaBin = typeof body?.gaia_bin === 'string'
+            ? body.gaia_bin
+            : (typeof body?.['x-bili-metadata-gaia-bin'] === 'string' ? body['x-bili-metadata-gaia-bin'] : '');
+          const payload = typeof body?.cookie === 'string' && gaiaBin
+            ? { rawCookie: body.cookie, gaia_bin: gaiaBin }
+            : (body?.cookie || body);
+          const account = await bili.loginWithCookie(payload);
           return jsonResponse({ ok: true, account });
         }
 

@@ -129,12 +129,19 @@ gcloud run deploy bili-mcp-worker \
 
 ## 扫码授权与接入 Gemini App
 
-### 1. 扫码授权 B 站账号
+### 1. 授权 B 站账号（扫码 / 浏览器完整 Cookie）
 浏览器直接打开（Netlify / Cloud Run / Workers 域名均可）：
 ```text
 https://<your-service-domain>/login
 ```
-在页面中输入 `MCP_AUTH_TOKEN`（仅通过 `Authorization: Bearer` 请求头校验，不会写入 URL），点击 **「生成扫码二维码」**，用手机哔哩哔哩 App 扫一扫确认即可。
+在页面中输入 `MCP_AUTH_TOKEN`（仅通过 `Authorization: Bearer` 请求头校验，不会写入 URL）：
+
+- **日常推荐（扫码登录）**：点击 **「生成扫码二维码」**，用手机哔哩哔哩 App 扫一扫确认即可（适合只读浏览、收件箱、点赞等常规场景）。
+- **防发评风控进阶（导入真实浏览器完整 Cookie）**：如果你开启了 `BILI_ALLOW_PUBLIC_COMMENT=true` 公开评论，且账号等级较低或未绑定手机号，纯扫码拿到的凭据缺少真实浏览器注册过的设备指纹（`buvid4` / `buvid_fp` / `_uuid` / `rpdid` / `x-bili-metadata-gaia-bin`），发评可能触发 B 站阿瓦隆 `state=17`（仅自己可见，他人不可见）。此时可按以下步骤改为导入真实浏览器凭据：
+  1. 用桌面浏览器登录 `https://www.bilibili.com/zh-Hans/`，打开任意视频并手动发一条评论（使浏览器完成设备指纹注册）；
+  2. 按 `F12` 打开开发者工具 → **Network**，找到 `/x/v2/reply/add` 请求，复制请求头中的整串 **`Cookie`**（以及可选的 **`x-bili-metadata-gaia-bin`**）；
+  3. 回到 `/login` 展开 **「备用：手动导入 B 站 Cookie」**，粘贴整串 Cookie（及可选的 `x-bili-metadata-gaia-bin`），点击 **「验证并保存 Cookie」** 即可。系统会自动解析并持久保留整套浏览器设备指纹（`SESSDATA` 有效期通常约 180 天，过期后再重新粘贴导入即可）。
+  > 本地可通过 `npm run debug:check-fold` 抽检最近评论的公开可见状态（`state=0` / 折叠 / `state=17`）。
 
 ### 2. 接入 Gemini App
 1. 打开 [gemini.google.com](https://gemini.google.com) → **Settings → Connected Apps → Custom Apps → Add a custom app**。

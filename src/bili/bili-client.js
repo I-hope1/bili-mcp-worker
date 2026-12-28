@@ -222,8 +222,12 @@ export function parseBiliCookieInput(input = {}) {
   const buvid_fp = pickField(rawObj.buvid_fp, 'buvid_fp');
   const b_nut = pickField(rawObj.b_nut, 'b_nut');
   const user_site = pickField(rawObj.user_site, 'user_site');
+  const _uuid = pickField(rawObj._uuid, '_uuid');
+  const rpdid = pickField(rawObj.rpdid, 'rpdid');
+  const sid = pickField(rawObj.sid, 'sid');
+  const gaia_bin = String(rawObj.gaia_bin ?? rawObj['x-bili-metadata-gaia-bin'] ?? '').replace(/^["'\s]+|["';\s]+$/g, '').trim();
 
-  const fields = [sessdata, bili_jct, buvid3, dedeUserId, dedeUserIdCkMd5, bili_ticket, bili_ticket_expires, buvid4, buvid_fp, b_nut, user_site];
+  const fields = [sessdata, bili_jct, buvid3, dedeUserId, dedeUserIdCkMd5, bili_ticket, bili_ticket_expires, buvid4, buvid_fp, b_nut, user_site, _uuid, rpdid, sid, gaia_bin];
   if (
     sessdata.length < 16
     || sessdata.length > 8192
@@ -245,6 +249,10 @@ export function parseBiliCookieInput(input = {}) {
     ...(buvid_fp ? { buvid_fp } : {}),
     ...(b_nut ? { b_nut } : {}),
     ...(user_site ? { user_site } : {}),
+    ...(_uuid ? { _uuid } : {}),
+    ...(rpdid ? { rpdid } : {}),
+    ...(sid ? { sid } : {}),
+    ...(gaia_bin ? { gaia_bin } : {}),
   };
 }
 
@@ -549,6 +557,73 @@ export function createBiliClient({
     return generated;
   }
 
+  const BILI_TICKET_HMAC_KEY = 'XgwSnGZ1p';
+  const RETRYABLE_HTTP_STATUSES = new Set([502, 503, 504, 520, 522, 524]);
+  let ticketMemCache = { ticket: '', expires: 0, csrf: '' };
+  let ticketFailUntil = 0;
+
+  function isRetryableFetchError(err, externalSignal = null) {
+    if (externalSignal?.aborted) return false;
+    if (!err) return false;
+    const name = String(err.name || '');
+    const msg = String(err.message || '').toLowerCase();
+    if (name === 'TimeoutError' || name === 'AbortError') return true;
+    if (msg.includes('timeout') || msg.includes('timed out') || msg.includes('aborted')) return true;
+    if (name === 'TypeError' || msg.includes('network') || msg.includes('fetch failed') || msg.includes('socket') || msg.includes('reset') || msg.includes('econn')) return true;
+    return false;
+  }
+
+  async function fetchWithRetry(url, init = {}, {
+    maxAttempts = 2,
+    timeoutMs = 15_000,
+    retryDelayMs = 400,
+    externalSignal = null,
+    beforeRetry = null,
+  } = {}) {
+    let lastErr = null;
+    let lastRes = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      if (attempt > 0) {
+        if (beforeRetry) {
+          const decision = await beforeRetry({ attempt, lastErr, lastRes });
+          if (decision?.stop) {
+            if (decision.recovered !== undefined) return { recovered: decision.recovered };
+            if (lastRes) return { res: lastRes };
+            throw lastErr || new Error('请求失败');
+          }
+          if (decision !== undefined && decision?.recovered !== undefined) {
+            return { recovered: decision.recovered };
+          }
+        }
+        if (retryDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, retryDelayMs * attempt));
+        }
+      }
+      const attemptSignal = externalSignal
+        ? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs);
+      try {
+        await throttle();
+        const res = await fetchImpl(url, { ...init, signal: attemptSignal });
+        if (attempt + 1 < maxAttempts && RETRYABLE_HTTP_STATUSES.has(res.status) && !externalSignal?.aborted) {
+          lastRes = res;
+          lastErr = null;
+          try { await res.body?.cancel(); } catch {}
+          continue;
+        }
+        return { res };
+      } catch (err) {
+        lastErr = err;
+        lastRes = null;
+        if (attempt + 1 >= maxAttempts || !isRetryableFetchError(err, externalSignal)) {
+          throw err;
+        }
+      }
+    }
+    if (lastRes) return { res: lastRes };
+    throw lastErr || new Error('请求失败');
+  }
+
   async function ensureBuvidBundle(existingB3 = '') {
     const trimmed = String(existingB3 || '').trim();
     const cached = readJsonSafe(storage, buvidFile(), null);
@@ -578,11 +653,102 @@ export function createBiliClient({
       const b4 = String(j?.data?.b_4 ?? '').trim();
       const bNut = String(Math.floor(now() / 1000));
       if (j?.code === 0 && b3) {
-        atomicWriteSecretJson(storage, buvidFile(), { buvid3: b3, buvid4: b4, bNut, at: new Date(now()).toISOString() });
+        const prev = (cached && typeof cached === 'object') ? cached : {};
+        atomicWriteSecretJson(storage, buvidFile(), { ...prev, buvid3: b3, buvid4: b4, bNut, at: new Date(now()).toISOString() });
         return { buvid3: b3, buvid4: b4, bNut };
       }
     } catch {}
     return { buvid3: '', buvid4: '', bNut: '' };
+  }
+
+  async function ensureBiliTicket(cred) {
+    if (!cred || !cred.sessdata) return { ticket: '', expires: '' };
+    const nowSec = Math.floor(now() / 1000);
+    const credCsrf = String(cred.bili_jct || '').trim();
+
+    if (cred.bili_ticket) {
+      const credExp = Number(cred.bili_ticket_expires) || 0;
+      if (!credExp || credExp > nowSec + 3600) {
+        return { ticket: String(cred.bili_ticket), expires: credExp ? String(credExp) : '' };
+      }
+    }
+
+    if (
+      ticketMemCache.ticket
+      && ticketMemCache.expires > nowSec + 6 * 3600
+      && (!credCsrf || !ticketMemCache.csrf || ticketMemCache.csrf === credCsrf)
+    ) {
+      return { ticket: ticketMemCache.ticket, expires: String(ticketMemCache.expires) };
+    }
+
+    const cached = readJsonSafe(storage, buvidFile(), null);
+    if (
+      cached
+      && typeof cached.biliTicket === 'string'
+      && cached.biliTicket
+      && Number(cached.biliTicketExpires) > nowSec + 6 * 3600
+      && (!credCsrf || !cached.biliTicketCsrf || cached.biliTicketCsrf === credCsrf)
+    ) {
+      ticketMemCache = {
+        ticket: cached.biliTicket,
+        expires: Number(cached.biliTicketExpires),
+        csrf: String(cached.biliTicketCsrf || ''),
+      };
+      return { ticket: cached.biliTicket, expires: String(cached.biliTicketExpires) };
+    }
+
+    if (ticketFailUntil > now()) {
+      return { ticket: '', expires: '' };
+    }
+
+    try {
+      const hexsign = crypto.createHmac('sha256', BILI_TICKET_HMAC_KEY).update(`ts${nowSec}`).digest('hex');
+      const u = new URL(`${API_ORIGIN}/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket`);
+      u.searchParams.set('key_id', 'ec02');
+      u.searchParams.set('hexsign', hexsign);
+      u.searchParams.set('context[ts]', String(nowSec));
+      u.searchParams.set('csrf', credCsrf);
+
+      const { res } = await fetchWithRetry(
+        u.toString(),
+        {
+          method: 'POST',
+          headers: {
+            'user-agent': DEFAULT_UA,
+            referer: 'https://www.bilibili.com/',
+            origin: 'https://www.bilibili.com',
+            'content-type': 'application/x-www-form-urlencoded',
+            'x-bili-proxy-mode': 'fast',
+          },
+          body: new URLSearchParams({ csrf: credCsrf }).toString(),
+        },
+        { maxAttempts: 2, timeoutMs: 6_000, retryDelayMs: 300 },
+      );
+      if (!res.ok) {
+        ticketFailUntil = now() + 5 * 60_000;
+        return { ticket: '', expires: '' };
+      }
+      const j = await readResponseExactJson(res);
+      const ticket = String(j?.data?.ticket ?? '').trim();
+      if (j?.code === 0 && ticket) {
+        const createdAt = Number(j?.data?.created_at) || nowSec;
+        const ttl = Number(j?.data?.ttl) || 259200;
+        const expires = createdAt + ttl;
+        ticketMemCache = { ticket, expires, csrf: credCsrf };
+        ticketFailUntil = 0;
+        const prev = (cached && typeof cached === 'object') ? cached : {};
+        atomicWriteSecretJson(storage, buvidFile(), {
+          ...prev,
+          biliTicket: ticket,
+          biliTicketExpires: String(expires),
+          biliTicketCsrf: credCsrf,
+          biliTicketAt: new Date(now()).toISOString(),
+        });
+        return { ticket, expires: String(expires) };
+      }
+    } catch {}
+    ticketFailUntil = now() + 5 * 60_000;
+    return { ticket: '', expires: '' };
   }
 
   async function ensureBuvid(existing = '') {
@@ -605,29 +771,118 @@ export function createBiliClient({
     return withWebIQuery(u.href, { spmid: '333.1007', alwaysTranslate: true });
   }
 
+  function generateBiliUuid(nowMs) {
+    const hex = (len) => crypto.randomBytes(Math.ceil(len / 2)).toString('hex').slice(0, len).toUpperCase();
+    const tail = String(Math.floor(nowMs % 100000)).padStart(5, '0');
+    return `${hex(8)}-${hex(4)}-${hex(4)}-${hex(4)}-${hex(12)}${tail}infoc`;
+  }
+
+  function generateBLsid(nowMs) {
+    const prefix = crypto.randomBytes(4).toString('hex').toUpperCase();
+    return `${prefix}_${Math.floor(nowMs).toString(16).toUpperCase()}`;
+  }
+
+  let webFpMemCache = null;
+  let sessionBLsid = '';
+  let sessionBLsidAt = 0;
+
+  function ensureWebFingerprint() {
+    const cached = readJsonSafe(storage, buvidFile(), null);
+    if (cached && typeof cached.webUuid === 'string' && cached.webUuid && typeof cached.buvidFp === 'string' && cached.buvidFp) {
+      webFpMemCache = { uuid: cached.webUuid, buvidFp: cached.buvidFp };
+      return webFpMemCache;
+    }
+    if (webFpMemCache) return webFpMemCache;
+    const uuid = generateBiliUuid(now());
+    const buvidFp = crypto.randomBytes(16).toString('hex');
+    webFpMemCache = { uuid, buvidFp };
+    const prev = (cached && typeof cached === 'object') ? cached : {};
+    atomicWriteSecretJson(storage, buvidFile(), {
+      ...prev,
+      webUuid: uuid,
+      buvidFp,
+    });
+    return webFpMemCache;
+  }
+
+  function getSessionBLsid() {
+    if (!sessionBLsid || now() - sessionBLsidAt > 30 * 60_000) {
+      sessionBLsid = generateBLsid(now());
+      sessionBLsidAt = now();
+    }
+    return sessionBLsid;
+  }
+
+  function buildDmImgParams(nowMs) {
+    const seed = Math.abs(Math.floor(nowMs)) % 10000;
+    const baseTs = 18000 + (seed % 25000);
+    let x = 2600 + (seed % 1400);
+    let y = -400 + (seed % 1200);
+    let z = 120 + (seed % 400);
+    const list = [];
+    for (let i = 0; i < 8; i++) {
+      x += ((seed + i * 197) % 520) - 240;
+      y += ((seed + i * 149) % 440) - 210;
+      z = Math.max(0, z + ((seed + i * 83) % 260) - 90);
+      list.push({
+        x,
+        y,
+        z,
+        timestamp: baseTs + i * 115 + ((seed + i * 31) % 70),
+        k: 62 + ((seed + i * 19) % 60),
+        type: i === 6 ? 1 : 0,
+      });
+    }
+    return {
+      dm_img_list: JSON.stringify(list),
+      dm_img_str: 'V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ',
+      dm_cover_img_str: 'QU5HTEUgKEludGVsLCBJbnRlbChSKSBJcmlzKFIpIFhlIEdyYXBoaWNzICgweDAwMDA5QTQ5KSBEaXJlY3QzRDExIHZzXzVfMCBwc181XzAsIEQzRDExKUdvb2dsZSBJbmMuIChJbnRlbC',
+      dm_img_inter: JSON.stringify({
+        ds: [{ t: 0, c: '', p: [1320, 42, 1715], s: [68, 11605, -11728] }],
+        wh: [5851, 6582, 75],
+        of: [2234, 3068, 134],
+      }),
+    };
+  }
+
   async function buildHeaders(cred, referer = 'https://www.bilibili.com/') {
     const headers = {
       'user-agent': DEFAULT_UA,
       referer,
     };
     const bundle = await ensureBuvidBundle(cred?.buvid3 || '');
+    const ticketBundle = cred?.sessdata ? await ensureBiliTicket(cred) : { ticket: '', expires: '' };
+    const webFp = ensureWebFingerprint();
     const parts = [];
+    const b3 = cred?.buvid3 || bundle.buvid3;
+    const b4 = cred?.buvid4 || bundle.buvid4;
+    const bNut = cred?.b_nut || bundle.bNut;
+    const uuidVal = cred?._uuid || webFp.uuid;
+    if (b3) parts.push(`buvid3=${b3}`);
+    if (bNut) parts.push(`b_nut=${bNut}`);
+    if (uuidVal) parts.push(`_uuid=${uuidVal}`);
+    if (b4) parts.push(`buvid4=${b4}`);
+    const buvidFp = cred?.buvid_fp || webFp.buvidFp;
+    if (buvidFp) parts.push(`buvid_fp=${buvidFp}`);
     if (cred && cred.sessdata) {
+      const userSite = cred.user_site || 'OVERSEAS';
+      parts.push(`user_site=${userSite}`);
       parts.push(`SESSDATA=${cred.sessdata}`, `bili_jct=${cred.bili_jct}`);
       const uid = cred.mid || cred.dedeUserId || '';
       if (uid) parts.push(`DedeUserID=${uid}`);
       if (cred.dedeUserIdCkMd5) parts.push(`DedeUserID__ckMd5=${cred.dedeUserIdCkMd5}`);
-      if (cred.bili_ticket) parts.push(`bili_ticket=${cred.bili_ticket}`);
-      if (cred.bili_ticket_expires) parts.push(`bili_ticket_expires=${cred.bili_ticket_expires}`);
-      if (cred.user_site) parts.push(`user_site=${cred.user_site}`);
+      parts.push('default_sites=%5B%22OVERSEAS%22%5D');
+      if (cred.sid) parts.push(`sid=${cred.sid}`);
+      if (ticketBundle.ticket) parts.push(`bili_ticket=${ticketBundle.ticket}`);
+      if (ticketBundle.expires) parts.push(`bili_ticket_expires=${ticketBundle.expires}`);
+      parts.push('CURRENT_FNVAL=4048');
+      parts.push('browser_resolution=1864-949');
+      if (cred.rpdid) parts.push(`rpdid=${cred.rpdid}`);
+      parts.push(`b_lsid=${getSessionBLsid()}`);
+      if (cred.gaia_bin) {
+        headers['x-bili-metadata-gaia-bin'] = cred.gaia_bin;
+      }
     }
-    const b3 = cred?.buvid3 || bundle.buvid3;
-    const b4 = cred?.buvid4 || bundle.buvid4;
-    const bNut = cred?.b_nut || bundle.bNut;
-    if (b3) parts.push(`buvid3=${b3}`);
-    if (b4) parts.push(`buvid4=${b4}`);
-    if (cred?.buvid_fp) parts.push(`buvid_fp=${cred.buvid_fp}`);
-    if (bNut) parts.push(`b_nut=${bNut}`);
     if (parts.length > 0) {
       headers.cookie = parts.join('; ');
     }
@@ -654,12 +909,12 @@ export function createBiliClient({
         return hit.data;
       }
     }
-    await throttle();
     const headers = await buildHeaders(cred, referer);
-    const res = await fetchImpl(urlStr, {
-      headers,
-      signal: signal || AbortSignal.timeout(20_000),
-    });
+    const { res } = await fetchWithRetry(
+      urlStr,
+      { headers },
+      { maxAttempts: 2, timeoutMs: 15_000, retryDelayMs: 350, externalSignal: signal || null },
+    );
     if (res.status === 412 || res.status === 429) {
       const mins = recordBan(`HTTP ${res.status}`);
       return { code: -412, message: `触发 B 站限流（HTTP ${res.status}），已自动熔断保护 ${mins} 分钟` };
@@ -751,6 +1006,10 @@ export function createBiliClient({
         ...(parsed.buvid_fp ? { buvid_fp: parsed.buvid_fp } : {}),
         ...(parsed.b_nut ? { b_nut: parsed.b_nut } : {}),
         ...(parsed.user_site ? { user_site: parsed.user_site } : {}),
+        ...(parsed._uuid ? { _uuid: parsed._uuid } : {}),
+        ...(parsed.rpdid ? { rpdid: parsed.rpdid } : {}),
+        ...(parsed.sid ? { sid: parsed.sid } : {}),
+        ...(parsed.gaia_bin ? { gaia_bin: parsed.gaia_bin } : {}),
         savedAt: new Date(now()).toISOString(),
       });
       navCache = { at: now(), mid: parsed.sessdata.slice(0, 12), data: nav };
@@ -1006,8 +1265,10 @@ export function createBiliClient({
   let likeChain = Promise.resolve();
   function likeThrottle(gapMs = 3000) {
     const step = likeChain.then(async () => {
-      const elapsed = now() - lastLikeAt;
-      if (elapsed < gapMs) {
+      const slotAt = Number(readJsonSafe(storage, 'bili-like-slot.json', null)?.at) || 0;
+      const latestAt = Math.max(lastLikeAt, slotAt);
+      const elapsed = now() - latestAt;
+      if (elapsed >= 0 && elapsed < gapMs) {
         await new Promise((r) => setTimeout(r, gapMs - elapsed));
       }
       const slot = await storage.updateJson('bili-like-slot.json', current => {
@@ -1076,9 +1337,14 @@ export function createBiliClient({
     }
   }
 
-  // Reserve before dispatch. A network error can mean the POST already succeeded:
-  // keep that reservation, and only refund an explicit rejection of our own write.
-  async function postWithQuota(key, reserve, url, headers, body) {
+  // Reserve before dispatch. On unknown outcomes (network/timeout without positive proof of absence),
+  // keep the reservation and never blindly re-POST. Only refund an explicit rejection of our own write.
+  async function postWithQuota(key, reserve, url, headers, body, {
+    retry = false,
+    verifyAfterRetryableError = null,
+    timeoutMs = 15_000,
+    retryDelayMs = 400,
+  } = {}) {
     const reservationId = crypto.randomUUID();
     let previous;
     const reserved = await storage.updateJson(key, current => {
@@ -1086,7 +1352,42 @@ export function createBiliClient({
       previous = current;
       return { ...reserve(current), reservationId };
     });
-    const res = await fetchImpl(url, { method: 'POST', headers, body, signal: AbortSignal.timeout(20_000) });
+
+    const maxAttempts = (retry || verifyAfterRetryableError) ? 2 : 1;
+    let outcome;
+    try {
+      outcome = await fetchWithRetry(
+        url,
+        { method: 'POST', headers, body },
+        {
+          maxAttempts,
+          timeoutMs,
+          retryDelayMs,
+          beforeRetry: verifyAfterRetryableError
+            ? async () => {
+                const check = await verifyAfterRetryableError();
+                if (check?.status === 'found') return { stop: true, recovered: check };
+                if (check?.status === 'absent') return undefined; // Positively absent -> safe to retry once
+                return { stop: true }; // Unknown outcome -> keep reservation, do NOT retry POST
+              }
+            : null,
+        },
+      );
+    } catch (err) {
+      if (verifyAfterRetryableError && isRetryableFetchError(err)) {
+        const check = await verifyAfterRetryableError();
+        if (check?.status === 'found') {
+          return { res: null, j: null, reserved, recovered: check };
+        }
+      }
+      throw err;
+    }
+
+    if (outcome.recovered) {
+      return { res: null, j: null, reserved, recovered: outcome.recovered };
+    }
+
+    const res = outcome.res;
     const j = await readResponseExactJson(res).catch(() => ({}));
     const limited = res.status === 412 || res.status === 429;
     const alreadyLiked = key === videoLikeQuotaFile() && j?.code === 65006;
@@ -1097,7 +1398,7 @@ export function createBiliClient({
       const mins = recordBan(`HTTP ${res.status}`);
       throw new Error(`触发 B 站限流（HTTP ${res.status}），已自动熔断 ${mins} 分钟`);
     }
-    return { res, j, reserved };
+    return { res, j, reserved, recovered: null };
   }
 
   async function postLike(key, url, headers, form, hourlyLimit, dailyLimit) {
@@ -1108,7 +1409,7 @@ export function createBiliClient({
       const hourly = current.hourly?.hourKey === hourKey ? Number(current.hourly.count) : 0;
       if (hourly >= hourlyLimit || daily >= dailyLimit) throw new Error('已达点赞配额上限');
       return { daily: { date, count: daily + 1 }, hourly: { hourKey, count: hourly + 1 } };
-    }, url, headers, form.toString());
+    }, url, headers, form.toString(), { retry: true });
     const alreadyLiked = key === videoLikeQuotaFile() && j?.code === 65006;
     if (!res.ok || (j?.code !== 0 && !alreadyLiked)) {
       throw new Error(`点赞失败：${j?.message || `HTTP ${res.status} code=${j?.code}`}`);
@@ -3074,6 +3375,108 @@ export function createBiliClient({
     };
   }
 
+  async function reportVideoWatch({ aid = '', bvid = '', cid = '', durationSec = 0, cred } = {}) {
+    if (!cred?.sessdata || !cred?.bili_jct) return false;
+    let resolvedAid = String(aid || '').trim();
+    let resolvedBvid = String(bvid || '').trim();
+    let resolvedCid = String(cid || '').trim();
+    let resolvedDuration = Number(durationSec) || 0;
+
+    if (!resolvedCid && (resolvedBvid || resolvedAid)) {
+      try {
+        const viewQuery = resolvedBvid
+          ? `bvid=${encodeURIComponent(resolvedBvid)}`
+          : `aid=${encodeURIComponent(resolvedAid)}`;
+        const viewRes = await apiGetJson(`${API_ORIGIN}/x/web-interface/view?${viewQuery}`, {
+          cred,
+          referer: resolvedBvid ? `https://www.bilibili.com/video/${resolvedBvid}/` : 'https://www.bilibili.com/',
+          useCache: true,
+        });
+        if (viewRes?.code === 0 && viewRes?.data) {
+          resolvedAid = resolvedAid || String(viewRes.data.aid || '');
+          resolvedBvid = resolvedBvid || String(viewRes.data.bvid || '');
+          resolvedCid = String(viewRes.data.cid || viewRes.data.pages?.[0]?.cid || '');
+          resolvedDuration = resolvedDuration || Number(viewRes.data.duration || viewRes.data.pages?.[0]?.duration || 0);
+        }
+      } catch {
+        return false;
+      }
+    }
+
+    if (!resolvedAid || !resolvedCid) return false;
+
+    const playedTime = resolvedDuration > 0
+      ? Math.max(5, Math.min(Math.floor(resolvedDuration * 0.35), 45))
+      : 20;
+    const startTs = Math.max(1, Math.floor(now() / 1000) - playedTime);
+    const referer = resolvedBvid ? `https://www.bilibili.com/video/${resolvedBvid}/` : 'https://www.bilibili.com/';
+
+    try {
+      const headers = {
+        ...(await buildHeaders(cred, referer)),
+        origin: 'https://www.bilibili.com',
+        'content-type': 'application/x-www-form-urlencoded',
+      };
+      const form = new URLSearchParams({
+        aid: resolvedAid,
+        cid: resolvedCid,
+        ...(resolvedBvid ? { bvid: resolvedBvid } : {}),
+        ...(cred.mid || cred.dedeUserId ? { mid: String(cred.mid || cred.dedeUserId) } : {}),
+        csrf: cred.bili_jct,
+        played_time: String(playedTime),
+        real_played_time: String(playedTime),
+        realtime: String(playedTime),
+        start_ts: String(startTs),
+        type: '3',
+        dt: '2',
+        play_type: '0',
+      });
+      await throttle();
+      const res = await fetchImpl(`${API_ORIGIN}/x/click-interface/web/heartbeat`, {
+        method: 'POST',
+        headers,
+        body: form.toString(),
+        signal: AbortSignal.timeout(5_000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  async function verifyCommentAfterTimeout({ type = '1', oid, root = '', mid = '', message = '', cred, referer = 'https://www.bilibili.com/', sinceSec = 0 }) {
+    if (!oid || !message) return { status: 'unknown' };
+    try {
+      const headers = await buildHeaders(cred, referer);
+      const url = root
+        ? `${API_ORIGIN}/x/v2/reply/reply?type=${encodeURIComponent(type)}&oid=${encodeURIComponent(oid)}&root=${encodeURIComponent(root)}&pn=1&ps=20`
+        : `${API_ORIGIN}/x/v2/reply/main?type=${encodeURIComponent(type)}&oid=${encodeURIComponent(oid)}&mode=2&next=0`;
+      const res = await fetchImpl(url, {
+        headers,
+        signal: AbortSignal.timeout(6_000),
+      });
+      if (!res.ok) return { status: 'unknown' };
+      const j = await readResponseExactJson(res).catch(() => null);
+      if (j?.code !== 0 || !Array.isArray(j?.data?.replies)) {
+        return { status: 'unknown' };
+      }
+      const cleanMid = String(mid || '').trim();
+      const cleanMsg = String(message || '').trim();
+      const hit = j.data.replies.find((r) => {
+        if (cleanMid && String(r?.mid ?? '') !== cleanMid) return false;
+        if (Number(r?.ctime || 0) < sinceSec) return false;
+        return String(r?.content?.message ?? '').trim() === cleanMsg;
+      });
+      if (hit) {
+        const rpid = String(hit.rpid_str ?? hit.rpid ?? '');
+        if (rpid) return { status: 'found', rpid };
+      }
+      return { status: 'absent' };
+    } catch {
+      return { status: 'unknown' };
+    }
+  }
+
   async function sendComment({
     bvid = '',
     oid = '',
@@ -3104,13 +3507,27 @@ export function createBiliClient({
 
     let resolvedOid = String(oid || '').trim();
     let resolvedBvid = String(bvid || '').trim();
+    let resolvedCid = '';
+    let resolvedDuration = 0;
     if (!resolvedOid && resolvedBvid) {
       const v = await readVideo(resolvedBvid, { includeSubtitles: false, includeComments: false, includeDanmaku: false, includeAudio: false });
       resolvedOid = v.aid;
       resolvedBvid = v.bvid;
+      resolvedCid = String(v.cid || '');
+      resolvedDuration = Number(v.durationSec || 0);
     }
     if (!resolvedOid) {
       throw new Error('缺少目标视频 BV 号或评论区 oid');
+    }
+
+    if (String(type || 1) === '1') {
+      await reportVideoWatch({
+        aid: resolvedOid,
+        bvid: resolvedBvid,
+        cid: resolvedCid,
+        durationSec: resolvedDuration,
+        cred,
+      });
     }
 
     let resolvedRoot = String(root || '').trim();
@@ -3120,10 +3537,12 @@ export function createBiliClient({
     }
 
     const params = {
-      type: String(type || 1),
-      oid: resolvedOid,
-      message: msg,
       plat: '1',
+      oid: resolvedOid,
+      type: String(type || 1),
+      message: msg,
+      at_name_to_mid: '{}',
+      gaia_source: 'main_web',
       csrf: cred.bili_jct,
       statistics: JSON.stringify({ appId: 182, platform: 5 }),
     };
@@ -3143,36 +3562,59 @@ export function createBiliClient({
       ]);
     }
 
-    const signedQuery = signWbi(params, nav.data.wbi_img, now());
-    const wRidMatch = signedQuery.match(/(?:^|&)w_rid=([^&]+)/);
-    const wtsMatch = signedQuery.match(/(?:^|&)wts=([^&]+)/);
-    const basePostUrl = wRidMatch && wtsMatch
-      ? `${API_ORIGIN}/x/v2/reply/add?w_rid=${wRidMatch[1]}&wts=${wtsMatch[1]}`
-      : `${API_ORIGIN}/x/v2/reply/add`;
-    const postUrl = withWebIQuery(basePostUrl);
+    const replyQueryParams = {
+      'x-bili-locale-json': JSON.stringify({ c_locale: { language: 'zh', script: 'Hans' }, always_translate: false }),
+      'x-bili-device-req-json': JSON.stringify({ platform: 'web', device: 'pc', spmid: '333.788', mobi_app: 'web_i' }),
+      ...buildDmImgParams(now()),
+    };
+    const signedReplyQuery = signWbi(replyQueryParams, nav.data.wbi_img, now());
+    const postUrl = `${API_ORIGIN}/x/v2/reply/add?${signedReplyQuery}`;
 
     const referer = resolvedBvid ? `https://www.bilibili.com/zh-Hans/video/${resolvedBvid}/` : 'https://www.bilibili.com/zh-Hans';
     const headers = {
       ...(await buildHeaders(cred, referer)),
+      accept: '*/*',
+      'accept-language': 'zh-CN,zh;q=0.9',
       origin: 'https://www.bilibili.com',
       'content-type': 'application/x-www-form-urlencoded',
     };
 
-    await throttle();
-    const { res, j, reserved } = await postWithQuota(quotaFile(), current => {
-      const latest = getTodayQuota(dailyLimit, hourlyLimit, current);
-      checkCommentQuota(latest, dailyLimit, hourlyLimit, cooldownSec);
-      const at = now();
-      return {
-        date: latest.date, comments: latest.commentsUsed + 1,
-        hourKey: latest.hourKey, hourlyComments: latest.commentsHourlyUsed + 1,
-        lastCommentAt: at, updatedAt: new Date(at).toISOString(),
-      };
-    }, postUrl, headers, new URLSearchParams(params).toString());
-    if (!res.ok || j?.code !== 0) {
-      throw new Error(`评论发送失败：${j?.message || `HTTP ${res.status} code=${j?.code}`}`);
+    const sendStartSec = Math.floor(now() / 1000) - 10;
+    const { res, j, reserved, recovered } = await postWithQuota(
+      quotaFile(),
+      current => {
+        const latest = getTodayQuota(dailyLimit, hourlyLimit, current);
+        checkCommentQuota(latest, dailyLimit, hourlyLimit, cooldownSec);
+        const at = now();
+        return {
+          date: latest.date, comments: latest.commentsUsed + 1,
+          hourKey: latest.hourKey, hourlyComments: latest.commentsHourlyUsed + 1,
+          lastCommentAt: at, updatedAt: new Date(at).toISOString(),
+        };
+      },
+      postUrl,
+      headers,
+      new URLSearchParams(params).toString(),
+      {
+        verifyAfterRetryableError: () => verifyCommentAfterTimeout({
+          type: String(type || 1),
+          oid: resolvedOid,
+          root: resolvedRoot,
+          mid: cred.mid || cred.dedeUserId || '',
+          message: msg,
+          cred,
+          referer,
+          sinceSec: sendStartSec,
+        }),
+      },
+    );
+    let rpid = recovered?.rpid || '';
+    if (!rpid) {
+      if (!res?.ok || j?.code !== 0) {
+        throw new Error(`评论发送失败：${j?.message || `HTTP ${res?.status} code=${j?.code}`}`);
+      }
+      rpid = String(j?.data?.rpid_str ?? j?.data?.rpid ?? '');
     }
-    const rpid = String(j?.data?.rpid_str ?? j?.data?.rpid ?? '');
     return {
       ok: true,
       rpid,

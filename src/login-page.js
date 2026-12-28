@@ -47,8 +47,12 @@ export function renderLoginPage() {
     <button id="btnLogout" class="danger" type="button">退出当前 B 站登录</button>
 
     <details>
-      <summary>备用：手动导入 B 站 Cookie</summary>
-      <textarea id="cookieInput" rows="3" placeholder="粘贴包含 SESSDATA=...; bili_jct=...; 的 Cookie 字符串"></textarea>
+      <summary>备用：手动导入 B 站 Cookie（开启公开评论防风控推荐）</summary>
+      <div style="font-size:12px;color:#94a3b8;margin-bottom:8px;line-height:1.5;">
+        纯扫码登录对只读/点赞足够；若开启公开评论后遇到「仅自己可见 (state=17)」，建议从桌面浏览器 F12 的 <code>/x/v2/reply/add</code> 请求头复制完整 <code>Cookie</code> 与可选的 <code>x-bili-metadata-gaia-bin</code> 导入。
+      </div>
+      <textarea id="cookieInput" rows="3" placeholder="粘贴包含 SESSDATA=...; bili_jct=...; buvid3=...; buvid_fp=... 的完整 Cookie 字符串"></textarea>
+      <input type="text" id="gaiaBinInput" placeholder="可选：x-bili-metadata-gaia-bin 请求头（防发评仅自己可见）" autocomplete="off" />
       <button id="btnCookie" class="secondary" type="button">验证并保存 Cookie</button>
     </details>
   </div>
@@ -157,10 +161,12 @@ export function renderLoginPage() {
     document.getElementById('btnCookie').onclick = async () => {
       if (!requireToken()) return;
       const cookie = document.getElementById('cookieInput').value.trim();
+      const gaia_bin = document.getElementById('gaiaBinInput').value.trim();
       if (!cookie) return;
       statusBox.textContent = '正在校验 Cookie...';
       try {
-        const res = await api('/api/cookie', { method: 'POST', body: JSON.stringify({ cookie }) });
+        const payload = gaia_bin ? { cookie, gaia_bin } : { cookie };
+        const res = await api('/api/cookie', { method: 'POST', body: JSON.stringify(payload) });
         statusBox.textContent = '✅ Cookie 登录成功：' + (res.account?.uname || '') + ' (UID: ' + (res.account?.mid || '') + ')';
       } catch (e) {
         statusBox.textContent = '❌ Cookie 校验失败：' + e.message;

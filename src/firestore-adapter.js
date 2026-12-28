@@ -118,7 +118,7 @@ export function createFirestoreStores({
           if (!res.ok) throw new Error(`Firestore 读取配额失败: HTTP ${res.status}`);
           const doc = await res.json();
           if (!doc.updateTime) throw new Error('Firestore 缺少版本号');
-          return { value: doc.fields.value.stringValue, version: doc.updateTime };
+          return { value: doc.fields?.value?.stringValue ?? null, version: doc.updateTime };
         },
         (value, version) => conditionalPatch(url, {
           key: { stringValue: key },

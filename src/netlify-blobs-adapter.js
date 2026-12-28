@@ -75,7 +75,16 @@ export function createNetlifyBlobsStores({ kvStore, memStore }) {
 
     async update(key, change) {
       const raw = await updateBlob(kvStore, encodeBlobKey(key), current => {
-        const value = change(current ? JSON.parse(current).value ?? current : null);
+        let prev = null;
+        if (current != null) {
+          try {
+            const rec = JSON.parse(current);
+            prev = rec && typeof rec === 'object' && 'value' in rec ? rec.value : current;
+          } catch {
+            prev = current;
+          }
+        }
+        const value = change(prev);
         if (value !== undefined) return JSON.stringify({ value, updatedAt: nowIsoUtc() });
       });
       if (raw !== undefined) return JSON.parse(raw).value;

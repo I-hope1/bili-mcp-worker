@@ -1690,4 +1690,278 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   assert.equal((await worker.fetch(new Request('https://bili.example.com/media/img/deadbeefdeadbeefdeadbeef'), { BILI_KV: kv })).status, 404);
 }
 
+// 20. Comment fingerprint: GenWebTicket caching, query-only WBI, dm_img, browser fingerprint passthrough, watch heartbeat
+{
+  const kv = makeMockKv();
+  const fixedNow = () => Date.parse('2026-12-27T04:00:00Z');
+  const nowSec = Math.floor(fixedNow() / 1000);
+  await kv.put('bili-credentials.json', JSON.stringify({
+    sessdata: 'dummy_sess_ticket_test',
+    bili_jct: 'abcdef0123456789abcdef0123456789',
+    mid: '654321',
+    buvid3: 'TEST-BUVID3-INFOC',
+    _uuid: 'TEST-UUID-12345infoc',
+    rpdid: '|(JJmYY|test',
+    sid: 'abc12345',
+    gaia_bin: 'Cgt3ZWItc2h1bWVuZxIEdGVzdA',
+  }));
+
+  const calls = [];
+  let ticketCalls = 0;
+  const fakeFetch = async (url, init = {}) => {
+    const s = String(url);
+    const headers = init.headers || {};
+    const body = typeof init.body === 'string' ? init.body : '';
+    calls.push({ url: s, method: init.method || 'GET', headers, body });
+
+    if (s.includes('Ticket/GenWebTicket')) {
+      ticketCalls += 1;
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { ticket: 'eyJ_mock_bili_ticket', created_at: nowSec, ttl: 259200 },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/nav')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: {
+          isLogin: true,
+          wbi_img: {
+            img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+            sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+          },
+        },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/web-interface/view') || s.includes('/x/web-interface/wbi/view')) {
+      return new Response(JSON.stringify({
+        code: 0,
+        data: { aid: 998877, bvid: 'BV11R3G6VEtu', cid: 556677, duration: 120, title: 'test' },
+      }), { status: 200 });
+    }
+    if (s.includes('/x/click-interface/web/heartbeat')) {
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    }
+    if (s.includes('/x/v2/reply/add')) {
+      return new Response(JSON.stringify({ code: 0, data: { rpid_str: '99990001' } }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+  };
+
+  const { store, flush } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, now: fixedNow, throttleGapMs: 0 });
+  const sent = await bili.sendComment({ bvid: 'BV11R3G6VEtu', message: '自然短评测试', dailyLimit: 10, hourlyLimit: 4, cooldownSec: 0 });
+  await flush();
+
+  assert.equal(sent.ok, true);
+  assert.equal(sent.rpid, '99990001');
+  assert.equal(ticketCalls, 1, 'GenWebTicket should be fetched once and cached');
+
+  const hbIdx = calls.findIndex((c) => c.url.includes('/x/click-interface/web/heartbeat'));
+  const addIdx = calls.findIndex((c) => c.url.includes('/x/v2/reply/add'));
+  assert.ok(hbIdx >= 0 && addIdx > hbIdx, 'watch heartbeat must be sent before reply/add');
+
+  const addCall = calls[addIdx];
+  const addParsedUrl = new URL(addCall.url);
+  assert.equal(addParsedUrl.origin + addParsedUrl.pathname, 'https://api.bilibili.com/x/v2/reply/add');
+  assert.ok(addParsedUrl.searchParams.get('x-bili-device-req-json')?.includes('web_i'));
+  assert.ok(addParsedUrl.searchParams.get('dm_img_list')?.startsWith('['));
+  assert.ok(addParsedUrl.searchParams.get('dm_img_str'));
+  assert.ok(addParsedUrl.searchParams.get('dm_cover_img_str'));
+  assert.ok(addParsedUrl.searchParams.get('dm_img_inter')?.startsWith('{'));
+
+  const { signWbi } = await import('../src/bili/bili-client.js');
+  const queryParamsOnly = {};
+  for (const [k, v] of addParsedUrl.searchParams.entries()) {
+    if (k !== 'w_rid' && k !== 'wts') queryParamsOnly[k] = v;
+  }
+  const expectedSigned = signWbi(queryParamsOnly, {
+    img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+    sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+  }, fixedNow());
+  assert.equal(
+    addParsedUrl.searchParams.get('w_rid'),
+    new URLSearchParams(expectedSigned).get('w_rid'),
+    'w_rid must match query-only WBI signature',
+  );
+
+  assert.equal(addCall.headers.referer, 'https://www.bilibili.com/zh-Hans/video/BV11R3G6VEtu/');
+  const cookieStr = String(addCall.headers.cookie || '');
+  assert.ok(cookieStr.includes('bili_ticket=eyJ_mock_bili_ticket'));
+  assert.ok(cookieStr.includes('_uuid=TEST-UUID-12345infoc'));
+  assert.ok(cookieStr.includes('rpdid=|(JJmYY|test'));
+  assert.ok(cookieStr.includes('sid=abc12345'));
+  assert.equal(addCall.headers['x-bili-metadata-gaia-bin'], 'Cgt3ZWItc2h1bWVuZxIEdGVzdA');
+  assert.ok(cookieStr.includes('buvid_fp='));
+  assert.ok(cookieStr.includes('b_lsid='));
+  assert.ok(cookieStr.includes('user_site=OVERSEAS'));
+  assert.ok(cookieStr.includes('CURRENT_FNVAL=4048'));
+  const form = new URLSearchParams(addCall.body);
+  assert.equal(form.get('at_name_to_mid'), '{}');
+  assert.equal(form.get('gaia_source'), 'main_web');
+  assert.deepEqual(JSON.parse(form.get('statistics')), { appId: 182, platform: 5 });
+
+  // Cached bili_ticket reused across requests
+  const { store: store2 } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+  const bili2 = createBiliClient({ storage: store2, fetchImpl: fakeFetch, now: fixedNow, throttleGapMs: 0 });
+  await bili2.sendComment({ bvid: 'BV11R3G6VEtu', oid: '998877', message: '第二条测试', dailyLimit: 10, hourlyLimit: 4, cooldownSec: 0 });
+  assert.equal(ticketCalls, 1);
+}
+
+// 21. Timeout retry + verified idempotent comment recovery + like/read retry + ticket cooldown
+{
+  const fixedNow = () => Date.parse('2026-12-27T05:00:00Z');
+  const nowSec = Math.floor(fixedNow() / 1000);
+  const seedCred = async (kv) => {
+    await kv.put('bili-credentials.json', JSON.stringify({
+      sessdata: 'dummy_sess_retry_test',
+      bili_jct: '1234567890abcdef1234567890abcdef',
+      mid: '777888',
+      buvid3: 'RETRY-BUVID3-INFOC',
+    }));
+  };
+
+  // 21a. sendComment: timeout on attempt 1 + reply/main positively confirms absent -> retries once under same quota slot
+  {
+    const kv = makeMockKv();
+    await seedCred(kv);
+    let addAttempts = 0;
+    let ticketSawFastMode = false;
+    let ticketBody = '';
+    const fakeFetch = async (url, init = {}) => {
+      const s = String(url);
+      if (s.includes('Ticket/GenWebTicket')) {
+        ticketSawFastMode = String(init.headers?.['x-bili-proxy-mode'] || '') === 'fast';
+        ticketBody = String(init.body || '');
+        return new Response(JSON.stringify({ code: 0, data: { ticket: 'eyJ_retry_ticket', created_at: nowSec, ttl: 259200 } }), { status: 200 });
+      }
+      if (s.includes('/x/web-interface/nav')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            isLogin: true,
+            wbi_img: {
+              img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+              sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+            },
+          },
+        }), { status: 200 });
+      }
+      if (s.includes('/x/v2/reply/add')) {
+        addAttempts += 1;
+        if (addAttempts === 1) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return new Response(JSON.stringify({ code: 0, data: { rpid_str: '5550001' } }), { status: 200 });
+      }
+      if (s.includes('/x/v2/reply/main')) {
+        return new Response(JSON.stringify({ code: 0, data: { replies: [] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    };
+    const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+    const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, now: fixedNow, throttleGapMs: 0 });
+    const res = await bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '12345', message: '超时重试测试', dailyLimit: 10, hourlyLimit: 4, cooldownSec: 0 });
+    assert.equal(res.ok, true);
+    assert.equal(res.rpid, '5550001');
+    assert.equal(res.commentsUsed, 1, 'retry must reuse the same single reserved quota slot');
+    assert.equal(addAttempts, 2);
+    assert.equal(ticketSawFastMode, true);
+    assert.ok(ticketBody.includes('csrf='));
+  }
+
+  // 21b. sendComment: timeout on attempt 1 + reply/main shows already landed -> recover rpid with zero duplicate POST
+  {
+    const kv = makeMockKv();
+    await seedCred(kv);
+    let addAttempts = 0;
+    const fakeFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('Ticket/GenWebTicket')) {
+        return new Response(JSON.stringify({ code: 0, data: { ticket: 'eyJ_retry_ticket2', created_at: nowSec, ttl: 259200 } }), { status: 200 });
+      }
+      if (s.includes('/x/web-interface/nav')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            isLogin: true,
+            wbi_img: {
+              img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+              sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+            },
+          },
+        }), { status: 200 });
+      }
+      if (s.includes('/x/v2/reply/add')) {
+        addAttempts += 1;
+        const err = new Error('The operation was aborted due to timeout');
+        err.name = 'TimeoutError';
+        throw err;
+      }
+      if (s.includes('/x/v2/reply/main')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            replies: [
+              { rpid_str: '5550002', mid: 777888, ctime: nowSec, content: { message: '已发出但回包超时测试' } },
+            ],
+          },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    };
+    const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+    const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, now: fixedNow, throttleGapMs: 0 });
+    const res = await bili.sendComment({ bvid: 'BV11R3G6VEtu', oid: '12345', message: '已发出但回包超时测试', dailyLimit: 10, hourlyLimit: 4, cooldownSec: 0 });
+    assert.equal(res.ok, true);
+    assert.equal(res.rpid, '5550002');
+    assert.equal(addAttempts, 1);
+  }
+
+  // 21c. likeVideo + apiGetJson retry on 504/TimeoutError and ticket failure cooldown prevents repeated retries
+  {
+    const kv = makeMockKv();
+    await seedCred(kv);
+    let likeAttempts = 0;
+    let cardAttempts = 0;
+    let ticketFailAttempts = 0;
+    const fakeFetch = async (url) => {
+      const s = String(url);
+      if (s.includes('Ticket/GenWebTicket')) {
+        ticketFailAttempts += 1;
+        return new Response('bad gateway', { status: 502 });
+      }
+      if (s.includes('/x/web-interface/archive/like')) {
+        likeAttempts += 1;
+        if (likeAttempts === 1) return new Response('gateway timeout', { status: 504 });
+        return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+      }
+      if (s.includes('/x/web-interface/card')) {
+        cardAttempts += 1;
+        if (cardAttempts === 1) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { card: { mid: '123', name: 'TestUP', sign: '', level_info: { current_level: 5 } }, follower: 100, archive_count: 5, like_num: 20 },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }), { status: 200 });
+    };
+    const { store } = await createKvBackedStateStore(kv, { encryptionSecret: 'k' });
+    const bili = createBiliClient({ storage: store, fetchImpl: fakeFetch, now: fixedNow, throttleGapMs: 0 });
+    const liked = await bili.likeVideo({ bvid: 'BV11R3G6VEtu' });
+    assert.equal(liked.ok, true);
+    assert.equal(likeAttempts, 2);
+    const user = await bili.getUserProfile('123');
+    assert.equal(user.name, 'TestUP');
+    assert.equal(cardAttempts, 2);
+    assert.equal(ticketFailAttempts, 2);
+  }
+}
+
 console.log('✅ All smoke tests passed!');
