@@ -1965,4 +1965,52 @@ assert.ok(callText.includes('[账号]') && callText.includes('[配额]'), `Unexp
   }
 }
 
+// 22. parseBiliCookieInput supports Copy as fetch (Node.js) and Copy as cURL (bash/cmd) snippets
+{
+  const { parseBiliCookieInput } = await import('../src/bili/bili-client.js');
+
+  // 22a. Chrome Copy as fetch (Node.js)
+  const fetchSnippet = `fetch("https://api.bilibili.com/x/web-interface/dynamic/entrance?web_location=333.1007", {
+    "headers": {
+      "accept": "*/*",
+      "x-bili-metadata-gaia-bin": "Cgt3ZWItc2h1bWVuZxIEdGVzdA",
+      "cookie": "buvid3=AAA-111infoc; _uuid=UUID-222infoc; buvid_fp=0123456789abcdef0123456789abcdef; SESSDATA=sess_from_fetch_1234567890; bili_jct=abcdef0123456789abcdef0123456789; rpdid=|(JJmYY|muRu0J'u~m)J)l~; sid=4v18601o"
+    },
+    "method": "GET"
+  });`;
+  const fromFetch = parseBiliCookieInput(fetchSnippet);
+  assert.equal(fromFetch.sessdata, 'sess_from_fetch_1234567890');
+  assert.equal(fromFetch.bili_jct, 'abcdef0123456789abcdef0123456789');
+  assert.equal(fromFetch.buvid3, 'AAA-111infoc');
+  assert.equal(fromFetch._uuid, 'UUID-222infoc');
+  assert.equal(fromFetch.buvid_fp, '0123456789abcdef0123456789abcdef');
+  assert.equal(fromFetch.rpdid, "|(JJmYY|muRu0J'u~m)J)l~");
+  assert.equal(fromFetch.sid, '4v18601o');
+  assert.equal(fromFetch.gaia_bin, 'Cgt3ZWItc2h1bWVuZxIEdGVzdA');
+
+  // 22b. Chrome Copy as cURL (bash) with $'...' ANSI-C quote and -H x-bili-metadata-gaia-bin
+  const curlSnippet = `curl 'https://api.bilibili.com/x/web-interface/dynamic/entrance' \\
+    -H 'accept: */*' \\
+    -H 'x-bili-metadata-gaia-bin: Cgt3ZWItc2h1bWVuZxIFZ2FpYTI' \\
+    -b $'buvid3=BBB-222infoc; SESSDATA=sess_from_curl_1234567890; bili_jct=1234567890abcdef1234567890abcdef; rpdid=|(JJmYY|muRu0J\\'u~m)J)l~'`;
+  const fromCurl = parseBiliCookieInput(curlSnippet);
+  assert.equal(fromCurl.sessdata, 'sess_from_curl_1234567890');
+  assert.equal(fromCurl.bili_jct, '1234567890abcdef1234567890abcdef');
+  assert.equal(fromCurl.buvid3, 'BBB-222infoc');
+  assert.equal(fromCurl.rpdid, "|(JJmYY|muRu0J'u~m)J)l~");
+  assert.equal(fromCurl.gaia_bin, 'Cgt3ZWItc2h1bWVuZxIFZ2FpYTI');
+
+  // 22c. Browser Copy as fetch (omits cookie, has credentials: include) gives actionable guidance
+  const browserFetch = `fetch("https://api.bilibili.com/x/web-interface/dynamic/entrance", {
+    "headers": { "x-bili-metadata-gaia-bin": "Cgt3ZWItc2h1bWVuZxIEdGVzdA" },
+    "method": "GET",
+    "credentials": "include"
+  });`;
+  assert.throws(
+    () => parseBiliCookieInput(browserFetch),
+    /Copy as fetch \(Node\.js\)/,
+    'browser fetch snippet without Cookie must give actionable hint',
+  );
+}
+
 console.log('✅ All smoke tests passed!');

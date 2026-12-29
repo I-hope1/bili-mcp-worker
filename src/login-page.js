@@ -49,10 +49,10 @@ export function renderLoginPage() {
     <details>
       <summary>备用：手动导入 B 站 Cookie（开启公开评论防风控推荐）</summary>
       <div style="font-size:12px;color:#94a3b8;margin-bottom:8px;line-height:1.5;">
-        纯扫码登录对只读/点赞足够；若开启公开评论后遇到「仅自己可见 (state=17)」，建议从桌面浏览器 F12 的 <code>/x/v2/reply/add</code> 请求头复制完整 <code>Cookie</code> 与可选的 <code>x-bili-metadata-gaia-bin</code> 导入。
+        纯扫码登录对只读/点赞足够；若开启公开评论后遇到「仅自己可见 (state=17)」，建议登录 <code>bilibili.com/zh-Hans/</code> 刷新首页（无需发测试评），在 F12 → Network 搜 <code>entrance</code>，右键 <b>Copy as fetch (Node.js)</b> 或 <b>Copy as cURL</b> 直接粘贴到下方，会自动提取 <code>Cookie</code> 与 <code>x-bili-metadata-gaia-bin</code>。
       </div>
-      <textarea id="cookieInput" rows="3" placeholder="粘贴包含 SESSDATA=...; bili_jct=...; buvid3=...; buvid_fp=... 的完整 Cookie 字符串"></textarea>
-      <input type="text" id="gaiaBinInput" placeholder="可选：x-bili-metadata-gaia-bin 请求头（防发评仅自己可见）" autocomplete="off" />
+      <textarea id="cookieInput" rows="4" placeholder="粘贴 Copy as fetch (Node.js) / Copy as cURL 片段，或完整 Cookie 字符串（SESSDATA=...; bili_jct=...;）"></textarea>
+      <input type="text" id="gaiaBinInput" placeholder="可选：单独粘贴 x-bili-metadata-gaia-bin（若上面粘贴了 fetch/cURL 可留空自动提取）" autocomplete="off" />
       <button id="btnCookie" class="secondary" type="button">验证并保存 Cookie</button>
     </details>
   </div>

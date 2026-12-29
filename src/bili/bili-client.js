@@ -194,12 +194,129 @@ export function normalizeBiliConfig(raw = {}) {
   };
 }
 
+function unescapeJsonStringBody(body) {
+  try {
+    return JSON.parse(`"${body}"`);
+  } catch {
+    return String(body || '').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+}
+
+function parseShellQuotedValue(text, startIdx) {
+  let i = startIdx;
+  while (i < text.length && /\s/.test(text[i])) i += 1;
+  if (i >= text.length) return '';
+
+  // ANSI-C quoting: $'...'
+  if (text[i] === '$' && text[i + 1] === "'") {
+    i += 2;
+    let out = '';
+    while (i < text.length) {
+      if (text[i] === '\\' && i + 1 < text.length) {
+        const nxt = text[i + 1];
+        if (nxt === "'" || nxt === '\\' || nxt === '"') out += nxt;
+        else out += text[i] + nxt;
+        i += 2;
+        continue;
+      }
+      if (text[i] === "'") break;
+      out += text[i++];
+    }
+    return out;
+  }
+
+  // POSIX single-quoted string with optional '\'' segments
+  if (text[i] === "'") {
+    let out = '';
+    while (i < text.length && text[i] === "'") {
+      i += 1;
+      while (i < text.length && text[i] !== "'") {
+        out += text[i++];
+      }
+      if (text[i] === "'") i += 1;
+      if (text.slice(i, i + 2) === "\\'") {
+        out += "'";
+        i += 2;
+      } else {
+        break;
+      }
+    }
+    return out;
+  }
+
+  // Double-quoted string (supports \" and cmd ^" escapes)
+  if (text[i] === '"') {
+    i += 1;
+    let out = '';
+    while (i < text.length) {
+      if ((text[i] === '\\' || text[i] === '^') && i + 1 < text.length) {
+        const nxt = text[i + 1];
+        if (nxt === '"' || nxt === '\\' || nxt === '^') {
+          out += nxt;
+          i += 2;
+          continue;
+        }
+      }
+      if (text[i] === '"') break;
+      out += text[i++];
+    }
+    return out;
+  }
+
+  return '';
+}
+
+function extractFromRequestSnippet(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return { cookie: '', gaiaBin: '', isBrowserFetchWithoutCookie: false };
+
+  let cookie = '';
+  let gaiaBin = '';
+
+  // 1) Chrome / Edge DevTools "Copy as fetch (Node.js)" or JSON header object
+  if (/\bfetch\s*\(/.test(text) || /"x-bili-metadata-gaia-bin"\s*:/i.test(text) || /"cookie"\s*:/i.test(text)) {
+    const cookieMatch = text.match(/"cookie"\s*:\s*"((?:\\.|[^"\\])*)"/i);
+    if (cookieMatch) cookie = unescapeJsonStringBody(cookieMatch[1]).trim();
+    const gaiaMatch = text.match(/"x-bili-metadata-gaia-bin"\s*:\s*"((?:\\.|[^"\\])*)"/i);
+    if (gaiaMatch) gaiaBin = unescapeJsonStringBody(gaiaMatch[1]).trim();
+    const isBrowserFetchWithoutCookie = !cookie && /\bfetch\s*\(/.test(text) && /"credentials"\s*:\s*"include"/i.test(text);
+    return { cookie, gaiaBin, isBrowserFetchWithoutCookie };
+  }
+
+  // 2) Chrome / Edge / Firefox DevTools "Copy as cURL (bash / cmd)"
+  if (/^\s*curl\b/i.test(text) || /(?:^|\s)(?:-H|--header|-b|--cookie)\s+['"$]/i.test(text)) {
+    const flagRe = /(?:^|\s)(-b|--cookie|-H|--header)\s+/gi;
+    let m;
+    while ((m = flagRe.exec(text)) !== null) {
+      const flag = m[1].toLowerCase();
+      const val = parseShellQuotedValue(text, m.index + m[0].length);
+      if (!val) continue;
+      if (flag === '-b' || flag === '--cookie') {
+        if (!cookie) cookie = val.trim();
+      } else {
+        const cookieHdr = val.match(/^cookie\s*:\s*([\s\S]+)$/i);
+        if (cookieHdr && !cookie) cookie = cookieHdr[1].trim();
+        const gaiaHdr = val.match(/^x-bili-metadata-gaia-bin\s*:\s*([\s\S]+)$/i);
+        if (gaiaHdr && !gaiaBin) gaiaBin = gaiaHdr[1].trim();
+      }
+    }
+    return { cookie, gaiaBin, isBrowserFetchWithoutCookie: false };
+  }
+
+  return { cookie: '', gaiaBin: '', isBrowserFetchWithoutCookie: false };
+}
+
 /**
- * 解析手动粘贴的 Cookie（支持整串 Cookie 字符串或分字段传入），防 CRLF/分号注入
+ * 解析手动粘贴的 Cookie（支持整串 Cookie、Chrome Copy as fetch (Node.js) / Copy as cURL 或分字段传入），防 CRLF/分号注入
  */
 export function parseBiliCookieInput(input = {}) {
   const rawObj = typeof input === 'string' ? { rawCookie: input } : (input || {});
-  const fullCookie = String(rawObj.rawCookie || rawObj.cookie || '').trim();
+  const rawText = String(rawObj.rawCookie || rawObj.cookie || '').trim();
+  const snippet = extractFromRequestSnippet(rawText);
+  if (snippet.isBrowserFetchWithoutCookie && !rawObj.sessdata && !rawObj.SESSDATA) {
+    throw new BiliAuthError('检测到浏览器 Copy as fetch 片段不含 Cookie（credentials: include）；请在 F12 中右键改选「Copy as fetch (Node.js)」或「Copy as cURL」，或直接粘贴请求头里的 Cookie。');
+  }
+  const fullCookie = snippet.cookie || rawText;
 
   const pickField = (explicitVal, cookieKey) => {
     const base = String(explicitVal || fullCookie || '').trim();
@@ -225,7 +342,7 @@ export function parseBiliCookieInput(input = {}) {
   const _uuid = pickField(rawObj._uuid, '_uuid');
   const rpdid = pickField(rawObj.rpdid, 'rpdid');
   const sid = pickField(rawObj.sid, 'sid');
-  const gaia_bin = String(rawObj.gaia_bin ?? rawObj['x-bili-metadata-gaia-bin'] ?? '').replace(/^["'\s]+|["';\s]+$/g, '').trim();
+  const gaia_bin = String(rawObj.gaia_bin ?? rawObj['x-bili-metadata-gaia-bin'] ?? snippet.gaiaBin ?? '').replace(/^["'\s]+|["';\s]+$/g, '').trim();
 
   const fields = [sessdata, bili_jct, buvid3, dedeUserId, dedeUserIdCkMd5, bili_ticket, bili_ticket_expires, buvid4, buvid_fp, b_nut, user_site, _uuid, rpdid, sid, gaia_bin];
   if (
