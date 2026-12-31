@@ -393,3 +393,86 @@ test('D1 缺少迁移时仍能读取，写入须在 POST 前停止', async () =>
   await assert.rejects(bili.sendComment({ oid: '111', message: '测试' }), /0002_action_state/);
   assert.equal(f.calls.filter(u => u.pathname.endsWith('/reply/add')).length, 0);
 });
+
+test('tools/list 为全部工具声明准确完整的 MCP annotations', async () => {
+  const handle = createBiliMcpHandler({ bili: {}, env: {} });
+  const raw = await handle(new Request('https://mock.invalid/mcp', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  }));
+  const res = await raw.json();
+  const tools = res?.result?.tools ?? [];
+  assert.equal(tools.length, 19);
+
+  const byName = new Map(tools.map((t) => [t.name, t]));
+  const readOnlyExternal = [
+    'bili_status',
+    'bili_read_video',
+    'bili_crop_video_frame',
+    'bili_get_danmaku',
+    'bili_get_comment_replies',
+    'bili_search_videos',
+    'bili_search_users',
+    'bili_get_user',
+    'bili_get_user_videos',
+    'bili_get_inbox',
+    'bili_get_dm_messages',
+  ];
+  for (const name of readOnlyExternal) {
+    assert.deepEqual(byName.get(name)?.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    }, name);
+  }
+  assert.deepEqual(byName.get('memory_search')?.annotations, {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
+  assert.deepEqual(byName.get('bili_send_dm')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  });
+  assert.deepEqual(byName.get('bili_reply_comment')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  });
+  assert.deepEqual(byName.get('bili_like_video')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(byName.get('bili_like_comment')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(byName.get('bili_roam_pick')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  });
+  assert.deepEqual(byName.get('memory_save')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  });
+  assert.deepEqual(byName.get('memory_delete')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: true,
+    openWorldHint: false,
+  });
+});
