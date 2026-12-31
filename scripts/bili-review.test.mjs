@@ -1,7 +1,10 @@
 // No real accounts, network calls or persistent databases.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import worker from '../src/worker.js';
+import { createBiliFetch } from '../src/proxy-fetch.js';
 import { createBiliClient } from '../src/bili/bili-client.js';
 import { createBiliMcpHandler } from '../src/mcp-server.js';
 import { createKvBackedStateStore } from '../src/kv-store.js';
@@ -475,4 +478,160 @@ test('tools/list 为全部工具声明准确完整的 MCP annotations', async ()
     idempotentHint: true,
     openWorldHint: false,
   });
+});
+
+test('读代理 412 且家宽回退也失败时，返回的原响应体仍应可读', async () => {
+  const proxied = createBiliFetch(
+    { BILI_READ_PROXY_URL: 'https://read.example.com', BILI_PROXY_URL: 'https://home.example.com' },
+    async (url) => {
+      if (url === 'https://read.example.com') return new Response('blocked', { status: 412 });
+      throw new Error('home proxy unreachable');
+    },
+  );
+  const res = await proxied('https://api.bilibili.com/x/web-interface/view?bvid=BV11R3G6VEtu');
+  assert.equal(res.status, 412);
+  assert.equal(await res.text(), 'blocked');
+});
+
+function audioSignature(secret, bvid, cid, exp, compress = false) {
+  return crypto.createHmac('sha256', secret).update(`${bvid}:${cid}:${compress ? '1' : '0'}:${exp}`).digest('hex');
+}
+
+test('/media/audio 应写回设备状态，并拒绝篡改 compress 的旧签名', async () => {
+  const token = 'audio-route-secret';
+  const bvid = 'BV11R3G6VEtu';
+  const cid = '123456';
+  const exp = Date.now() + 60_000;
+
+  const tamperKv = memory();
+  const legacySig = crypto.createHmac('sha256', token).update(`${bvid}:${cid}:${exp}`).digest('hex');
+  const tampered = await worker.fetch(
+    new Request(`https://example.com/media/audio?bvid=${bvid}&cid=${cid}&exp=${exp}&compress=1&sig=${legacySig}`),
+    { BILI_KV: tamperKv, MCP_AUTH_TOKEN: token },
+  );
+  assert.equal(tampered.status, 403);
+
+  const originalFetch = globalThis.fetch;
+  const kv = memory();
+  await kv.put('bili-credentials.json', JSON.stringify({
+    sessdata: 'dummy_sess_audio_12345',
+    bili_jct: '0123456789abcdef0123456789abcdef',
+    mid: '123456',
+  }));
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/frontend/finger/spi')) {
+      return Response.json({ code: 0, data: { b_3: 'B3-FROM-API', b_4: 'B4-FROM-API' } });
+    }
+    if (s.includes('GenWebTicket')) {
+      return Response.json({ code: 0, data: { ticket: 'ticket-from-api', created_at: 1700000000, ttl: 259200 } });
+    }
+    if (s.includes('/x/player/playurl')) {
+      return Response.json({
+        code: 0,
+        data: {
+          timelength: 60_000,
+          dash: { audio: [{ bandwidth: 64000, mimeType: 'audio/mp4', baseUrl: 'https://upos-test.bilivideo.com/a.m4s' }] },
+        },
+      });
+    }
+    if (s.includes('a.m4s')) {
+      return new Response('audio-bytes', { status: 200, headers: { 'content-type': 'audio/mp4' } });
+    }
+    throw new Error(`unexpected fetch: ${s}`);
+  };
+  try {
+    const sig = audioSignature(token, bvid, cid, exp);
+    const res = await worker.fetch(
+      new Request(`https://example.com/media/audio?bvid=${bvid}&cid=${cid}&exp=${exp}&sig=${sig}`),
+      { BILI_KV: kv, MCP_AUTH_TOKEN: token },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-bili-audio-mode'), 'direct');
+    assert.equal(await res.text(), 'audio-bytes');
+    const buvid = JSON.parse(await kv.get('bili-buvid.json'));
+    assert.equal(buvid.buvid3, 'B3-FROM-API');
+    assert.equal(buvid.biliTicket, 'ticket-from-api');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('bili_read_video 签发的音频链接携带 compress=0 并可被 /media/audio 验证', async () => {
+  const token = 'audio-e2e-secret';
+  const kv = memory();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.includes('/x/frontend/finger/spi')) {
+      return Response.json({ code: 0, data: { b_3: 'B3-E2E', b_4: 'B4-E2E' } });
+    }
+    if (s.includes('/x/web-interface/nav')) {
+      return Response.json({
+        code: 0,
+        data: {
+          isLogin: false,
+          wbi_img: {
+            img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+            sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+          },
+        },
+      });
+    }
+    if (s.includes('/x/web-interface/wbi/view')) {
+      return Response.json({
+        code: 0,
+        data: {
+          bvid: 'BV11R3G6VEtu', aid: 111, cid: 101, title: '音频测试',
+          duration: 60, pubdate: 1750000000,
+          owner: { mid: 123, name: 'UP' },
+          stat: { view: 1, like: 2, reply: 0, danmaku: 0, coin: 0, favorite: 0, share: 0 },
+          pages: [{ page: 1, cid: 101, duration: 60, part: 'P1' }],
+        },
+      });
+    }
+    if (s.includes('/x/tag/archive/tags')) return Response.json({ code: 0, data: [] });
+    if (s.includes('/x/player/playurl')) {
+      return Response.json({
+        code: 0,
+        data: {
+          timelength: 60_000,
+          dash: { audio: [{ bandwidth: 64000, mimeType: 'audio/mp4', baseUrl: 'https://upos-test.bilivideo.com/e2e.m4s' }] },
+        },
+      });
+    }
+    if (s.includes('e2e.m4s')) {
+      return new Response('audio-e2e-bytes', { status: 200, headers: { 'content-type': 'audio/mp4' } });
+    }
+    throw new Error(`unexpected fetch: ${s}`);
+  };
+  try {
+    const res = await worker.fetch(new Request('https://example.com/mcp', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: {
+          name: 'bili_read_video',
+          arguments: {
+            target: 'BV11R3G6VEtu', visual: 'none', includeAudio: true,
+            maxSubtitleLines: 0, maxComments: 0, maxDanmaku: 0,
+          },
+        },
+      }),
+    }), { BILI_KV: kv, MCP_AUTH_TOKEN: token });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.ok(!body.result.isError, JSON.stringify(body));
+    const text = body.result.content[0].text;
+    const match = text.match(/https:\/\/example\.com\/media\/audio\S+/);
+    assert.ok(match, text);
+    assert.ok(match[0].includes('compress=0'));
+    const audioRes = await worker.fetch(new Request(match[0]), { BILI_KV: kv, MCP_AUTH_TOKEN: token });
+    assert.equal(audioRes.status, 200);
+    assert.equal(audioRes.headers.get('x-bili-audio-mode'), 'direct');
+    assert.equal(await audioRes.text(), 'audio-e2e-bytes');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
