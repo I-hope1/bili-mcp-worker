@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createBiliClient } from '../src/bili/bili-client.js';
 import { createBiliMcpHandler } from '../src/mcp-server.js';
+import worker from '../src/worker.js';
+import { TOOL_ANNOTATIONS_KV_KEY } from '../src/tool-annotations.js';
 import { createKvBackedStateStore } from '../src/kv-store.js';
 import { createNetlifyBlobsStores } from '../src/netlify-blobs-adapter.js';
 import { createFirestoreStores } from '../src/firestore-adapter.js';
@@ -475,4 +477,258 @@ test('tools/list 为全部工具声明准确完整的 MCP annotations', async ()
     idempotentHint: true,
     openWorldHint: false,
   });
+});
+
+function makeAnnotationsKv() {
+  const map = new Map();
+  return {
+    map,
+    async get(k) { return map.get(k) ?? null; },
+    async put(k, v) { map.set(k, String(v)); },
+    async delete(k) { map.delete(k); },
+  };
+}
+
+async function listToolsViaWorker(env) {
+  const res = await worker.fetch(
+    new Request('https://mock.invalid/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.MCP_AUTH_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    }),
+    env,
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  return new Map((data?.result?.tools || []).map((t) => [t.name, t]));
+}
+
+test('MCP annotations 配置 API 支持鉴权、读写、合并、单工具与全量重置并即时生效于 tools/list', async () => {
+  const kv = makeAnnotationsKv();
+  const env = { BILI_KV: kv, MCP_AUTH_TOKEN: 'admin-secret-token' };
+  const authHeaders = {
+    authorization: 'Bearer admin-secret-token',
+    'content-type': 'application/json',
+  };
+
+  // 1. 未鉴权与 OAuth token 均被拒绝
+  const unauthRes = await worker.fetch(new Request('https://mock.invalid/api/annotations'), env);
+  assert.equal(unauthRes.status, 401);
+  await kv.put('oauth_at:bili_at_test', JSON.stringify({ expiresAt: Date.now() + 60_000 }));
+  const oauthRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', {
+      headers: { authorization: 'Bearer bili_at_test' },
+    }),
+    env,
+  );
+  assert.equal(oauthRes.status, 401);
+
+  // 2. GET /api/annotations 返回全部 19 个工具及其默认 annotations
+  const getRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', { headers: authHeaders }),
+    env,
+  );
+  assert.equal(getRes.status, 200);
+  const initial = await getRes.json();
+  assert.equal(initial.ok, true);
+  assert.equal(initial.storageAvailable, true);
+  assert.equal(initial.tools.length, 19);
+  assert.deepEqual(initial.overrides, {});
+
+  // 3. PUT /api/annotations 保存覆盖后立即生效于 MCP tools/list，且自动裁剪与默认值相同的字段
+  const putRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        overrides: {
+          bili_like_video: { readOnlyHint: true, destructiveHint: false }, // destructiveHint 与默认相同应被裁剪
+          memory_save: { destructiveHint: true },
+        },
+      }),
+    }),
+    env,
+  );
+  assert.equal(putRes.status, 200);
+  const afterPut = await putRes.json();
+  assert.deepEqual(afterPut.overrides, {
+    bili_like_video: { readOnlyHint: true },
+    memory_save: { destructiveHint: true },
+  });
+  assert.ok(afterPut.updatedAt);
+
+  const toolsAfterPut = await listToolsViaWorker(env);
+  assert.deepEqual(toolsAfterPut.get('bili_like_video')?.annotations, {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.deepEqual(toolsAfterPut.get('memory_save')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: false,
+  });
+  // 未修改的工具保持默认
+  assert.deepEqual(toolsAfterPut.get('bili_reply_comment')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  });
+
+  // 4. PATCH /api/annotations 支持增量合并以及使用 null 清除单个工具覆盖
+  const patchRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({
+        overrides: {
+          bili_reply_comment: { destructiveHint: false },
+          memory_save: null,
+        },
+      }),
+    }),
+    env,
+  );
+  assert.equal(patchRes.status, 200);
+  const afterPatch = await patchRes.json();
+  assert.deepEqual(afterPatch.overrides, {
+    bili_like_video: { readOnlyHint: true },
+    bili_reply_comment: { destructiveHint: false },
+  });
+
+  // 5. DELETE /api/annotations?tool=... 仅重置指定工具
+  const delOneRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations?tool=bili_like_video', {
+      method: 'DELETE',
+      headers: authHeaders,
+    }),
+    env,
+  );
+  assert.equal(delOneRes.status, 200);
+  const afterDelOne = await delOneRes.json();
+  assert.deepEqual(afterDelOne.overrides, {
+    bili_reply_comment: { destructiveHint: false },
+  });
+
+  // 6. DELETE /api/annotations 全量恢复默认并清理 KV 键
+  const delAllRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', {
+      method: 'DELETE',
+      headers: authHeaders,
+    }),
+    env,
+  );
+  assert.equal(delAllRes.status, 200);
+  const afterDelAll = await delAllRes.json();
+  assert.deepEqual(afterDelAll.overrides, {});
+  assert.equal(kv.map.has(TOOL_ANNOTATIONS_KV_KEY), false);
+
+  const toolsAfterReset = await listToolsViaWorker(env);
+  assert.deepEqual(toolsAfterReset.get('bili_reply_comment')?.annotations, {
+    readOnlyHint: false,
+    destructiveHint: true,
+    idempotentHint: false,
+    openWorldHint: true,
+  });
+});
+
+test('MCP annotations 分层优先级（默认 < 环境变量 < KV 覆盖）与严格参数校验', async () => {
+  const kv = makeAnnotationsKv();
+  const env = {
+    BILI_KV: kv,
+    MCP_AUTH_TOKEN: 'admin-secret-token',
+    MCP_TOOL_ANNOTATIONS: JSON.stringify({
+      bili_like_video: { readOnlyHint: true },
+      bili_roam_pick: { readOnlyHint: true },
+    }),
+  };
+  const authHeaders = {
+    authorization: 'Bearer admin-secret-token',
+    'content-type': 'application/json',
+  };
+
+  // 环境变量生效
+  const toolsFromEnv = await listToolsViaWorker(env);
+  assert.equal(toolsFromEnv.get('bili_like_video')?.annotations?.readOnlyHint, true);
+  assert.equal(toolsFromEnv.get('bili_roam_pick')?.annotations?.readOnlyHint, true);
+
+  // KV 可将环境变量修改过的字段显式覆盖回代码默认值（不应被误裁剪）
+  const putRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        overrides: {
+          bili_like_video: { readOnlyHint: false },
+        },
+      }),
+    }),
+    env,
+  );
+  assert.equal(putRes.status, 200);
+  const putData = await putRes.json();
+  assert.deepEqual(putData.overrides, { bili_like_video: { readOnlyHint: false } });
+  const toolsAfterKv = await listToolsViaWorker(env);
+  assert.equal(toolsAfterKv.get('bili_like_video')?.annotations?.readOnlyHint, false);
+  assert.equal(toolsAfterKv.get('bili_roam_pick')?.annotations?.readOnlyHint, true);
+
+  // 严格校验非法输入
+  for (const badBody of [
+    { overrides: { unknown_tool: { readOnlyHint: true } } },
+    { overrides: { bili_like_video: { unknownHint: true } } },
+    { overrides: { bili_like_video: { readOnlyHint: 'true' } } },
+    { notOverrides: {} },
+  ]) {
+    const res = await worker.fetch(
+      new Request('https://mock.invalid/api/annotations', {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify(badBody),
+      }),
+      env,
+    );
+    assert.equal(res.status, 400);
+  }
+
+  // 未配置 BILI_KV 时保存返回 503
+  const noKvRes = await worker.fetch(
+    new Request('https://mock.invalid/api/annotations', {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ overrides: { bili_like_video: { readOnlyHint: true } } }),
+    }),
+    { MCP_AUTH_TOKEN: 'admin-secret-token' },
+  );
+  assert.equal(noKvRes.status, 503);
+
+  // KV 损坏数据不会导致 tools/list 崩溃
+  await kv.put(TOOL_ANNOTATIONS_KV_KEY, '{invalid-json');
+  const toolsCorrupted = await listToolsViaWorker(env);
+  assert.equal(toolsCorrupted.get('bili_like_video')?.annotations?.readOnlyHint, true); // 回退到环境变量
+});
+
+test('前端 /login 与 /annotations 均渲染 MCP annotations 配置界面且不泄露密钥', async () => {
+  const env = { BILI_KV: makeAnnotationsKv(), MCP_AUTH_TOKEN: 'super-secret-do-not-leak' };
+
+  const loginRes = await worker.fetch(new Request('https://mock.invalid/login'), env);
+  assert.equal(loginRes.status, 200);
+  const loginHtml = await loginRes.text();
+  assert.ok(loginHtml.includes('id="panelAnnotations"'));
+  assert.ok(loginHtml.includes('id="btnSaveAnnotations"'));
+  assert.ok(loginHtml.includes('/api/annotations'));
+  assert.ok(!loginHtml.includes('super-secret-do-not-leak'));
+
+  const annRes = await worker.fetch(new Request('https://mock.invalid/annotations'), env);
+  assert.equal(annRes.status, 200);
+  const annHtml = await annRes.text();
+  assert.ok(annHtml.includes('class="card wide"'));
+  assert.ok(annHtml.includes('id="tabAnnotations"'));
+  assert.ok(annHtml.includes('let activeTab = "annotations"'));
+  assert.ok(!annHtml.includes('super-secret-do-not-leak'));
 });

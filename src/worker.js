@@ -1,7 +1,15 @@
 import { createBiliClient } from './bili/bili-client.js';
 import { createKvBackedStateStore } from './kv-store.js';
-import { createBiliMcpHandler } from './mcp-server.js';
+import { createBiliMcpHandler, getMcpToolCatalog } from './mcp-server.js';
 import { renderLoginPage } from './login-page.js';
+import {
+  AnnotationValidationError,
+  buildToolAnnotationsView,
+  loadToolAnnotationRecord,
+  parseEnvToolAnnotationOverrides,
+  resetToolAnnotationOverrides,
+  saveToolAnnotationOverrides,
+} from './tool-annotations.js';
 import { createBiliFetch, createAudioTranscoder } from './proxy-fetch.js';
 import { createImageCropper } from './image-crop.js';
 import { buildWwwAuthenticateHeader, handleOAuthRequest, verifyOAuthAccessToken } from './oauth.js';
@@ -91,8 +99,8 @@ export default {
       if (oauthRes) return oauthRes;
     }
 
-    if (path === '/login' && request.method === 'GET') {
-      return new Response(renderLoginPage(), {
+    if ((path === '/login' || path === '/annotations') && request.method === 'GET') {
+      return new Response(renderLoginPage({ initialTab: path === '/annotations' ? 'annotations' : 'login' }), {
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'no-store',
@@ -104,6 +112,61 @@ export default {
     if (path.startsWith('/api/')) {
       if (!(await checkBearerAuth(request, env, { allowOAuth: false }))) {
         return jsonResponse({ error: 'Unauthorized: 请通过 Authorization: Bearer 提供有效的 MCP_AUTH_TOKEN' }, 401);
+      }
+
+      if (path === '/api/annotations') {
+        const catalog = getMcpToolCatalog();
+        const validToolNames = new Set(catalog.map((t) => t.name));
+        const envOverrides = parseEnvToolAnnotationOverrides(env.MCP_TOOL_ANNOTATIONS, validToolNames);
+        const storageAvailable = Boolean(env.BILI_KV && typeof env.BILI_KV.put === 'function');
+
+        try {
+          if (request.method === 'GET') {
+            const { overrides: kvOverrides, updatedAt } = await loadToolAnnotationRecord(env.BILI_KV, validToolNames);
+            return jsonResponse(
+              buildToolAnnotationsView(catalog, { envOverrides, kvOverrides, updatedAt, storageAvailable }),
+            );
+          }
+
+          if (request.method === 'PUT' || request.method === 'PATCH') {
+            let body;
+            try {
+              body = await request.json();
+            } catch {
+              return jsonResponse({ error: '请求体必须是有效的 JSON' }, 400);
+            }
+            if (!body || typeof body !== 'object' || Array.isArray(body) || !('overrides' in body)) {
+              return jsonResponse({ error: '请求体必须包含 overrides 对象' }, 400);
+            }
+            const mode = request.method === 'PATCH' ? 'merge' : (body.mode || 'replace');
+            const { overrides: kvOverrides, updatedAt } = await saveToolAnnotationOverrides(
+              env.BILI_KV,
+              catalog,
+              body.overrides,
+              { mode, envOverrides },
+            );
+            return jsonResponse(
+              buildToolAnnotationsView(catalog, { envOverrides, kvOverrides, updatedAt, storageAvailable }),
+            );
+          }
+
+          if (request.method === 'DELETE') {
+            const toolName = String(url.searchParams.get('tool') || '').trim();
+            const { overrides: kvOverrides, updatedAt } = await resetToolAnnotationOverrides(
+              env.BILI_KV,
+              catalog,
+              { toolName, envOverrides },
+            );
+            return jsonResponse(
+              buildToolAnnotationsView(catalog, { envOverrides, kvOverrides, updatedAt, storageAvailable }),
+            );
+          }
+
+          return jsonResponse({ error: 'Method Not Allowed' }, 405);
+        } catch (err) {
+          const status = err instanceof AnnotationValidationError ? err.status : 400;
+          return jsonResponse({ error: err?.message || String(err) }, status);
+        }
       }
 
       const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN, db: env.BILI_DB });
