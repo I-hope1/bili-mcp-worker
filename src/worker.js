@@ -68,6 +68,10 @@ async function hmacSign(secret, text) {
   return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+function audioSignPayload({ bvid, cid, compress = false, exp }) {
+  return `${bvid}:${cid}:${compress ? '1' : '0'}:${exp}`;
+}
+
 async function checkBearerAuth(request, env, { allowOAuth = false } = {}) {
   const expected = String(env.MCP_AUTH_TOKEN || '').trim();
   if (!expected) return false;
@@ -266,24 +270,26 @@ export default {
       const cid = url.searchParams.get('cid') || '';
       const exp = Number(url.searchParams.get('exp') || '0');
       const sig = url.searchParams.get('sig') || '';
+      const compress = url.searchParams.get('compress') === '1';
       if (!bvid || !cid || !exp || exp < Date.now() || !sig) {
         return jsonResponse({ error: '音频链接已过期或参数缺失' }, 403);
       }
-      const expectedSig = await hmacSign(signingSecret, `${bvid}:${cid}:${exp}`);
+      const expectedSig = await hmacSign(signingSecret, audioSignPayload({ bvid, cid, compress, exp }));
       if (!constantTimeEqual(sig, expectedSig)) {
         return jsonResponse({ error: '音频签名无效' }, 403);
       }
-      const { store } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
+      const { store, flush } = await createKvBackedStateStore(env.BILI_KV, { encryptionSecret: env.MCP_AUTH_TOKEN });
       const bili = createBiliClient({
         storage: store,
         fetchImpl: createBiliFetch(env),
         transcodeAudioImpl: createAudioTranscoder(env),
       });
-      const compress = url.searchParams.get('compress') === '1';
       try {
         return await bili.fetchAudioStream({ bvid, cid, compress });
       } catch (err) {
         return jsonResponse({ error: err?.message || String(err) }, 502);
+      } finally {
+        await flush();
       }
     }
 
@@ -308,8 +314,8 @@ export default {
         const signingSecret = String(env.MCP_AUTH_TOKEN || '').trim();
         if (!signingSecret) return '';
         const exp = Date.now() + 15 * 60 * 1000;
-        const sig = await hmacSign(signingSecret, `${bvid}:${cid}:${exp}`);
-        return `${url.origin}/media/audio?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&exp=${exp}&sig=${sig}`;
+        const sig = await hmacSign(signingSecret, audioSignPayload({ bvid, cid, compress: false, exp }));
+        return `${url.origin}/media/audio?bvid=${encodeURIComponent(bvid)}&cid=${encodeURIComponent(cid)}&compress=0&exp=${exp}&sig=${sig}`;
       };
       const createShortImageUrl = async ({ base64, mimeType }) => {
         if (!env.BILI_KV) return { shortUrlError: '图片存储未配置' };

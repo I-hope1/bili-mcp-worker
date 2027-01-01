@@ -152,12 +152,10 @@ export function createBiliFetch(env = {}, baseFetchImpl = null) {
         return wrapRelayedCookies(readRes);
       }
 
+      let homeRes = null;
+      let homeErr = null;
       try {
-        await readRes?.body?.cancel();
-      } catch {}
-
-      try {
-        const homeRes = await sendViaProxy({
+        homeRes = await sendViaProxy({
           chosenProxyUrl: proxyUrl,
           chosenToken: proxyToken,
           isHomeProxy: true,
@@ -166,11 +164,20 @@ export function createBiliFetch(env = {}, baseFetchImpl = null) {
           baseHeaders,
           init,
         });
-        return wrapRelayedCookies(homeRes);
-      } catch (homeErr) {
-        if (readRes) return wrapRelayedCookies(readRes);
-        throw homeErr;
+      } catch (err) {
+        homeErr = err;
       }
+
+      // Only discard the read-proxy response once the fallback actually succeeded.
+      // Canceling before the home-proxy attempt made the returned fallback body unreadable.
+      if (homeRes) {
+        try {
+          await readRes?.body?.cancel();
+        } catch {}
+        return wrapRelayedCookies(homeRes);
+      }
+      if (readRes) return wrapRelayedCookies(readRes);
+      throw homeErr;
     }
 
     // Write requests (or read requests when only BILI_PROXY_URL is configured)
